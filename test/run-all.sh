@@ -59,6 +59,31 @@ for f in hls hls360 fmp4 dash live; do
 done
 pass "all stream outputs decode without errors"
 
+echo "== browser bridge never reopens a Castnet you quit"
+# A Castnet home with no app running: everything the extension does on its own must answer
+# "not running" without starting Castnet (only a download, the video menu or "Open" may).
+HOST="$ROOT/dist/Castnet.app/Contents/MacOS/castnet-host"
+APPEXE="$ROOT/dist/Castnet.app/Contents/MacOS/Castnet"
+before=$(pgrep -f "^$APPEXE\$" | wc -l)
+mkdir -p "$WORK/bridge"
+replies=$(CASTNET_HOME="$WORK/bridge" /usr/bin/python3 -I - "$HOST" <<'PY'
+import json, struct, subprocess, sys
+def call(m):
+    b = json.dumps(m).encode()
+    o = subprocess.run([sys.argv[1]], input=struct.pack('<I', len(b)) + b, capture_output=True, timeout=30).stdout
+    return json.loads(o[4:4 + struct.unpack('<I', o[:4])[0]])
+r = {t: call({'type': t, 'request': {'url': 'https://www.youtube.com/watch?v=x', 'kind': 'ytdlp'}})
+     for t in ['ping', 'formats', 'renew', 'adopt', 'renewals', 'list']}
+ok = (r['ping'].get('running') is False and all(r[t].get('notRunning') for t in ['formats', 'renew', 'adopt'])
+      and r['renewals'].get('items') == [] and r['list'].get('ok') is False)
+print('ok' if ok else json.dumps(r))
+PY
+)
+sleep 2
+after=$(pgrep -f "^$APPEXE\$" | wc -l)
+[ "$replies" = "ok" ] && pass "background lookups, renewals and status checks answer “not running”" || fail "bridge replies: $replies"
+[ "$after" -eq "$before" ] && pass "…and none of them started Castnet" || fail "the bridge started Castnet ($before → $after running)"
+
 echo "== download manager (queues, scheduler, duplicates, batch, quarantine)"
 SELFTEST="$(swift build -c release --arch arm64 --arch x86_64 --package-path "$ROOT/app" --show-bin-path 2>/dev/null)/castnet-selftest"
 [ -x "$SELFTEST" ] || swift build -c release --arch arm64 --arch x86_64 --package-path "$ROOT/app" --product castnet-selftest >/dev/null 2>&1

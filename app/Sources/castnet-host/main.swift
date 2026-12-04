@@ -5,7 +5,7 @@ import Darwin
 //
 // The browser starts this process and talks to it over stdin/stdout. Each message is a
 // 4-byte native-endian length followed by UTF-8 JSON. Each request is relayed to
-// the Castnet app over its Unix socket; the app is launched first if needed.
+// the Castnet app over its Unix socket; the app is opened first only for something the person did (see below).
 // The host keeps no state and exits when the browser closes stdin.
 
 let version = "1.5.5"
@@ -178,6 +178,16 @@ while let msg = readMessage() {
         // Listing a site's qualities can take a while (the site is queried live).
         let wait = type == "formats" ? 100 : (type == "renew" ? 40 : 15)
         var reply = sendToApp(msg, timeout: wait)
+        // Castnet opens only for something the person just did: a download handed over, the video
+        // menu opened ("formats" with launch: true), or "Open Castnet". Lookups the extension makes
+        // on its own (qualities fetched ahead while a video plays, link renewal) never reopen an app
+        // the person quit.
+        let personAsked = ["download", "downloadBatch", "show"].contains(type)
+            || (type == "formats" && obj["launch"] as? Bool == true)
+        if reply == nil, !personAsked {
+            writeMessage(["ok": false, "notRunning": true, "error": "Castnet is not running"])
+            continue
+        }
         if reply == nil {
             if launchApp(background: type != "show") { reply = sendToApp(msg, timeout: wait) }
         }

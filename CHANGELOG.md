@@ -15,6 +15,7 @@ All notable changes to Castnet. The format follows [Keep a Changelog](https://ke
 - A link that opens a new tab only to download leaves no empty tab behind.
 
 ### Fixed
+- **Castnet no longer reopens by itself after you quit it.** Playing a video on YouTube and other video sites made the extension ask Castnet for the video's qualities in the background, which opened Castnet again, and so did automatic link renewal. Now Castnet opens only for something you did: a download you hand it, *Download this video* on a page, or *Open Castnet*. With Castnet closed, the toolbar panel shows that it isn't running.
 - **The speed limiter really limits.** A plain download could run at full speed with the limiter on, especially on one connection: Castnet paused the connection, but macOS kept receiving data while it was paused. Now each connection asks the server for only as much as the limit allows (a quarter second's worth at a time). Turning the limit on, off or changing it applies at once, also to downloads already running.
 - The speed limiter now also covers HLS and DASH streams, video-site downloads (yt-dlp is restarted with the new limit and continues from its partial file) and torrents. Before, it only applied to plain files.
 - A download's own speed limit is kept when Castnet restarts.

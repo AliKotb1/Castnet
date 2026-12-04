@@ -479,10 +479,16 @@ async function cookiesFor(urls, storeId = null) {
 
 // ---------------------------------------------------------------- site qualities (YouTube etc.)
 
-function siteState(pageUrl) {
+/**
+ * The site's quality list for a page. `launch` = the person asked for it (opened the menu), so
+ * Castnet may be opened to answer; lookups made ahead of time never reopen a Castnet you quit.
+ */
+function siteState(pageUrl, launch = false) {
   const key = canonicalPage(pageUrl);
   let st = siteCache.get(key);
-  if (st && (st.status === 'loading' || Date.now() - st.ts < (st.status === 'ok' ? 20 * 60000 : 60000))) return st;
+  const fresh = st && (st.status === 'loading' || Date.now() - st.ts < (st.status === 'ok' ? 20 * 60000 : 60000));
+  // A lookup that failed only because Castnet was closed is retried when the person asks.
+  if (fresh && !(launch && st.status === 'error' && st.notRunning)) return st;
   st = { key, url: key.startsWith('https://www.youtube.com/watch') ? key : pageUrl, status: 'loading', data: null, error: null, ts: Date.now() };
   siteCache.set(key, st);
   if (siteCache.size > 60) siteCache.delete(siteCache.keys().next().value);
@@ -491,9 +497,10 @@ function siteState(pageUrl) {
       const status = await getAppStatus();
       if (!status.ok || !status.info?.ytdlp) throw new Error('unavailable');
       const res = await sendNative({
-        type: 'formats',
+        type: 'formats', launch,
         request: { url: st.url, kind: 'ytdlp', pageUrl: st.url, userAgent: navigator.userAgent, cookies: await cookiesFor([st.url]) },
       }, 110000);
+      if (res?.notRunning) st.notRunning = true;
       if (!res?.ok) throw new Error(res?.error || 'No video found');
       st.data = res.formats;
       st.status = res.formats?.options?.length ? 'ok' : 'empty';
@@ -586,9 +593,10 @@ function siteEntries(st) {
 
 /**
  * The menu for a tab (and frame). `explicit` = the user opened the menu, which allows a
- * site lookup even on pages that aren't known video sites.
+ * site lookup even on pages that aren't known video sites. `launch` = the person asked to
+ * download from the page, so Castnet may be opened for the lookup (never otherwise).
  */
-async function buildMenu(tabId, { frameId = null, frameUrl = null, explicit = false } = {}) {
+async function buildMenu(tabId, { frameId = null, frameUrl = null, explicit = false, launch = false } = {}) {
   await ready;
   let tab;
   try { tab = await chrome.tabs.get(tabId); } catch { return { entries: [], status: 'empty' }; }
@@ -602,7 +610,9 @@ async function buildMenu(tabId, { frameId = null, frameUrl = null, explicit = fa
   const pageForSite = frameUrl && frameId && isSiteUrl(frameUrl) ? frameUrl : tab.url;
   const canSite = app.ok && app.info?.ytdlp && /^https?:/.test(pageForSite);
   let site = null;
-  if (canSite && (isSiteUrl(pageForSite) || (explicit && !sniffed.length))) site = siteState(pageForSite);
+  if (canSite && (isSiteUrl(pageForSite) || (explicit && !sniffed.length)) && (launch || appView.running)) {
+    site = siteState(pageForSite, launch);
+  }
 
   let entries = sniffed;
   let status = sniffed.length ? 'ready' : 'empty';
@@ -881,13 +891,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           frameId: fromTab != null ? sender.frameId : null,
           frameUrl: fromTab != null ? sender.url : null,
           explicit: !!msg.explicit,
+          launch: !!msg.launch,
         });
       case 'prefetch': {
         // A video started playing: warm up the quality list for known video sites.
         if (fromTab == null) return {};
         const url = sender.frameId && isSiteUrl(sender.url) ? sender.url : sender.tab.url;
         const app = await getAppStatus();
-        if (app.ok && app.info?.ytdlp && isSiteUrl(url) && !isDisabledUrl(sender.tab.url)) siteState(url);
+        // Only while Castnet is open: a video playing must never reopen a Castnet you quit.
+        if (app.ok && app.info?.running && app.info?.ytdlp && isSiteUrl(url) && !isDisabledUrl(sender.tab.url)) siteState(url);
         return {};
       }
       case 'download':
@@ -1036,10 +1048,10 @@ chrome.contextMenus?.onClicked.addListener(async (info, tab) => {
     }
     // falls through: blob:/MediaSource players use the best entry of the menu
     case 'grab-page': {
-      const menu = await buildMenu(tab.id, { frameId: info.frameId, frameUrl: info.frameUrl, explicit: true });
+      const menu = await buildMenu(tab.id, { frameId: info.frameId, frameUrl: info.frameUrl, explicit: true, launch: true });
       let best = menu.entries.find((e) => !e.disabled);
       if (!best && menu.status.startsWith('loading')) {
-        const st = siteState(info.frameUrl && info.frameId ? info.frameUrl : tab.url);
+        const st = siteState(info.frameUrl && info.frameId ? info.frameUrl : tab.url, true);
         await st.promise;
         best = (await buildMenu(tab.id, { frameId: info.frameId, frameUrl: info.frameUrl })).entries.find((e) => !e.disabled);
       }

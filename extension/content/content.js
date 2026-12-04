@@ -465,7 +465,8 @@
 
   async function refreshMenu(waitedMs = 0) {
     if (!menuOpen || !ui) return;
-    const menu = await send({ type: 'getMenu', explicit: true });
+    // The person opened the panel's menu to download: Castnet may be opened to list qualities.
+    const menu = await send({ type: 'getMenu', explicit: true, launch: true });
     if (!menuOpen || !ui) return;
     const keepPolling = renderMenu(menu, waitedMs);
     position();
