@@ -7,6 +7,10 @@ public final class RequestContext {
     public let cookies: [CookieInfo]
     public let userAgent: String?
     public let referer: String?
+    /// Form downloads: the method and form data the browser sent (nil = GET).
+    public let method: String?
+    public let body: Data?
+    public var isForm: Bool { (method ?? "GET").uppercased() != "GET" }
 
     private static let skip: Set<String> = [
         "host", "connection", "content-length", "cookie", "range", "if-range", "accept-encoding",
@@ -22,6 +26,9 @@ public final class RequestContext {
         cookies = request.cookies ?? []
         userAgent = request.userAgent ?? h.first { $0.key.lowercased() == "user-agent" }?.value
         referer = request.referer ?? h.first { $0.key.lowercased() == "referer" }?.value
+        let m = request.method?.uppercased()
+        method = (m == nil || m == "GET") ? nil : m
+        body = method == nil ? nil : request.body.flatMap { Data(base64Encoded: $0) }
     }
 
     public init(headers: [String: String] = [:], cookies: [CookieInfo] = [], userAgent: String? = nil, referer: String? = nil) {
@@ -29,6 +36,8 @@ public final class RequestContext {
         self.cookies = cookies
         self.userAgent = userAgent
         self.referer = referer
+        self.method = nil
+        self.body = nil
     }
 
     public func cookieHeader(for url: URL) -> String? {
@@ -45,6 +54,10 @@ public final class RequestContext {
         if let c = cookieHeader(for: url) { r.setValue(c, forHTTPHeaderField: "Cookie") }
         if let range { r.setValue(range, forHTTPHeaderField: "Range") }
         for (k, v) in extra { r.setValue(v, forHTTPHeaderField: k) }
+        if let method {
+            r.httpMethod = method
+            r.httpBody = body
+        }
         return r
     }
 

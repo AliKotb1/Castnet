@@ -13,7 +13,7 @@
 **[⬇ Download Castnet for Mac](https://github.com/AliKotb1/Castnet/releases/latest)** (free, open source, macOS 13 or later)
 
 - **The browser extension** works in the Chrome family (Chrome, Edge, Brave, Arc, Vivaldi, Opera, Chromium), the Firefox family (Firefox, Zen, LibreWolf, Floorp, Waterfox) and **Safari**. It watches network responses, recognizes video and audio (MP4/WebM/MP3…, HLS `.m3u8`, DASH `.mpd`), and puts a **Download this video** panel on any playing video. The panel lists every quality with its size, and an **×** closes it until you refresh. Sites that send picture and sound as two separate files (Facebook, Instagram, Reddit, Vimeo…) are detected by reading the file headers, and appear as **one** choice that downloads both and merges them.
-- **Castnet.app** is a native download manager: toolbar, categories, queues with a scheduler, speed limiter, batch download, clipboard monitoring, and *Download File Info*, *download status*, *download complete* and *duplicate link* windows. It downloads with **up to 32 connections and dynamic segmentation**, handles HLS (including AES-128 encrypted streams, fMP4, separate audio and live recording) and DASH, and merges audio and video.
+- **Castnet.app** is a native download manager: toolbar, categories, queues with a scheduler, speed limiter, batch download, clipboard monitoring, and *Download File Info*, *download status*, *download complete* and *duplicate link* windows. It downloads with **up to 32 connections and dynamic segmentation**, handles HLS (including AES-128 encrypted streams, fMP4, separate audio and live recording) and DASH, merges audio and video, and downloads **torrents** (magnet links and .torrent files).
 
 **Downloads that survive expired links.** Many sites hand out video links that stop working after a while, and download managers usually stop with an error. When that happens in Castnet, it gets a fresh link through your browser in the background, checks it's the same file, and **continues from the byte where it stopped**. Network drops are waited out and never count as failures.
 
@@ -74,7 +74,7 @@ Chrome Web Store, Edge Add-ons, Firefox Add-ons (addons.mozilla.org) and Safari 
 ## Build the DMG (for you)
 
 ```bash
-./scripts/fetch-vendor.sh      # once per release: downloads yt-dlp, builds FFmpeg + QuickJS into ./vendor
+./scripts/fetch-vendor.sh      # once per release: downloads yt-dlp, builds FFmpeg, QuickJS and aria2 into ./vendor
 ./scripts/make-dmg.sh          # → dist/Castnet-<version>.dmg (universal: Apple Silicon + Intel)
 ```
 
@@ -92,7 +92,7 @@ To sign for distribution, set `SIGN_IDENTITY="Developer ID Application: …"` an
 - **YouTube, Vimeo, X, TikTok, Instagram, Facebook and 30+ other sites** list every available quality, from 4K down to 144p plus audio only, even ones you haven't played. Downloads come out as MP4 (H.264/AAC where the site offers it) with picture and sound merged.
 - **The toolbar popup** shows the same quality list, has an **On for this site** switch, and a **Download all links…** button.
 - **Right-click menu:** *Download with Castnet* (on a link), *Download this video with Castnet*, *Download the video on this page*, *Download all links with Castnet*, *Download selected links with Castnet*. The two "links" items open a link picker with type filters.
-- **Every download the browser starts goes to Castnet**, of any type and size, in Chrome-family and Firefox-family browsers. If Castnet isn't running, it's started. Castnet downloads it itself when it can fetch the same file (it checks first). When only the browser can (a one-time link, a file the page made, a form download), the browser finishes it and Castnet takes the finished file into its list and folder, so it still ends up in one place, once. **Links to PDFs** go to Castnet instead of opening in the browser's viewer. **Hold ⌥ Option while clicking** to keep one in the browser. Private windows stay private. *Settings* in the popup can limit it to certain file types or turn it off. Safari doesn't let extensions take over downloads.
+- **Every download the browser starts goes to Castnet, and only Castnet downloads it**, like IDM and FDM. In Firefox, Zen and other Firefox-family browsers the download is stopped as soon as its headers arrive, so the browser never starts it. In Chrome-family browsers it's cancelled the moment it's created and the browser's download bubble stays hidden. Either way the file is fetched once, by Castnet, which asks for the address you clicked (sites that hand out a fresh signed link each time, like Canvas or cloud storage, give Castnet its own), with the page's cookies and headers. Form downloads (*Export as CSV* buttons) are sent again with the same form data. **Links to PDFs** go to Castnet instead of opening in the browser's viewer. **Hold ⌥ Option while clicking** to keep one in the browser. The browser also keeps files the page made itself and private windows, and downloads a file itself if Castnet can't get it. *Settings* in the popup can limit it to certain file types or turn it off. Safari doesn't let extensions take over downloads.
 
 **In the app**
 
@@ -101,7 +101,8 @@ To sign for distribution, set `SIGN_IDENTITY="Developer ID Application: …"` an
 - **Columns:** File Name, Size, Status, Time left, Transfer rate, Last Try Date, Description.
 - **Download File Info** before each download (Save As, folder, category, *Start Download* / *Download Later*), a **download status** window per download (segment map, per-connection table, speed limiter, options on completion), and **Download complete** with *Open* / *Open With…* / *Open Folder*. Each of these can be turned off.
 - **Connections:** 1–32 per download (default 8). Each connection is a separate connection to the server. If a server refuses that many, Castnet drops to fewer on its own.
-- **Speed limiter:** for all downloads from the status bar, or for one download in its status window.
+- **Speed limiter:** for all downloads from the status bar, or for one download in its status window. It applies to every kind of download (files, HLS/DASH streams, video sites and torrents) and takes effect at once, also for downloads already running.
+- **Torrents:** click a magnet link or a .torrent download in the browser, paste a magnet link into *Add URL*, or open a .torrent file in Finder. Castnet downloads the torrent's files itself (with aria2, which ships inside the app) and stops sharing when they're complete. *Settings → Torrents* can make Castnet the Mac's app for magnet links and .torrent files.
 - **Queues and scheduler:** *Download Later* (or *Add to Queue*) puts a download in a queue. Make as many queues as you like. In the **Scheduler**, each queue gets a start time, a stop time, the days it runs, how many files download at the same time, and what to do when it's done: nothing, quit Castnet, put the Mac to sleep, or shut it down. Sleep and shut down show a countdown you can cancel first, and they only happen if the queue downloaded something and you didn't pause any of its files. *Files in the queue* sets the order (Move Up / Move Down).
 - **One download's "when done":** the *Options on completion* tab of its status window can also quit, sleep or shut down when that download finishes.
 - **Batch download** (Tasks menu, ⇧⌘N): an address with a `*` and a range (`IMG_*.jpg` from 1 to 120, zero-padded to 4 digits → `IMG_0001.jpg` … `IMG_0120.jpg`, or letters a–z), or a pasted list of links. *Add Batch Download from Clipboard* and *Import Links from File…* fill the list for you. *Export Links to File…* saves every address in the list.
@@ -182,11 +183,12 @@ How it finds media on any site, in three layers:
                             # download-manager tests (queues, scheduler, duplicates, batch, quarantine)
 node test/e2e.mjs /tmp/x [--youtube]   # real Chrome + extension in a throwaway profile; requests are
                                        # recorded by test/fake-host.py, never sent to your app
-node test/e2e-takeover.mjs /tmp/x      # real Chrome + a test copy of Castnet: every download (and PDF link) ends up in
-                                       # Castnet, including ones only the browser can fetch
+node test/e2e-takeover.mjs /tmp/x      # real Chrome + a test copy of Castnet: every download (links, redirects, forms,
+                                       # new tabs, PDF links) ends up in Castnet only, fetched once
 node test/e2e-renew.mjs /tmp/x         # real Chrome + a headless test copy of Castnet: the video link
                                        # expires mid-download and must be renewed and finished byte-identical
-python3 test/zen-firefox.py /tmp/x [browser-binary]   # Zen/Firefox through Marionette with a throwaway profile
+python3 test/zen-firefox.py /tmp/x [browser-binary]   # Zen/Firefox through Marionette with a throwaway profile,
+                                                      # including the same takeover checks
 ./test/app-update-test.sh /tmp/x       # a test copy updates itself in place and keeps its downloads
 ./test/dmg-test.sh dist/Castnet-1.5.5.dmg   # installs the DMG into a sandbox with no Homebrew and downloads from it
 ```
@@ -234,6 +236,6 @@ Bug reports and pull requests are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md
 
 ## License
 
-Castnet is released under the [MIT License](LICENSE). The app bundles yt-dlp (Unlicense), FFmpeg (LGPL 2.1+) and QuickJS (MIT) as separate programs; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Castnet is released under the [MIT License](LICENSE). The app bundles yt-dlp (Unlicense), FFmpeg (LGPL 2.1+), QuickJS (MIT) and aria2 (GPL 2.0+) as separate programs; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 Use Castnet only for content you have the right to download. Respect the terms of the sites you use it on.

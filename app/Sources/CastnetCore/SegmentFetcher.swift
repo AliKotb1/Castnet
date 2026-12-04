@@ -23,12 +23,15 @@ final class SegmentFetcher {
     let ctx: RequestContext
     let session: URLSession
     let concurrency: Int
+    /// This download's own speed limit (the global one always applies too).
+    var limiter: RateLimiter?
     private var keyCache: [URL: Data] = [:]
     private let keyLock = NSLock()
 
-    init(ctx: RequestContext, concurrency: Int) {
+    init(ctx: RequestContext, concurrency: Int, limiter: RateLimiter? = nil) {
         self.ctx = ctx
         self.concurrency = concurrency
+        self.limiter = limiter
         session = URLSession(configuration: RequestContext.sessionConfiguration(maxConnectionsPerHost: concurrency + 2))
     }
 
@@ -56,11 +59,21 @@ final class SegmentFetcher {
         return data
     }
 
+    /// Speed limiter: a segment starts only when the limit allows more data.
+    private func pace() async throws {
+        while true {
+            let wait = max(RateLimiter.global.pending(), limiter?.pending() ?? 0)
+            if wait < 0.01 { return }
+            try await Task.sleep(nanoseconds: UInt64(wait * 1e9))
+        }
+    }
+
     private func fetchOne(_ job: SegmentJob, into dir: URL) async throws -> Int64 {
         let dest = Self.path(for: job, in: dir)
         if let size = (try? FileManager.default.attributesOfItem(atPath: dest.path)[.size]) as? NSNumber {
             return size.int64Value
         }
+        try await pace()
         var attempt = 0
         while true {
             try Task.checkCancellation()
@@ -93,6 +106,8 @@ final class SegmentFetcher {
                 }
                 try FileManager.default.moveItem(at: staging, to: dest)
                 let size = (try? FileManager.default.attributesOfItem(atPath: dest.path)[.size] as? NSNumber)?.int64Value ?? 0
+                _ = RateLimiter.global.consume(Int(size))
+                _ = limiter?.consume(Int(size))
                 return size
             } catch {
                 if error is CancellationError || (error as? URLError)?.code == .cancelled { throw CancellationError() }
@@ -123,7 +138,9 @@ final class SegmentFetcher {
                 next += 1
                 group.addTask { try await self.fetchOne(job, into: dir) }
             }
-            for _ in 0..<min(concurrency, jobs.count) { addNext() }
+            // Under a speed limit, a few segments at a time keep the first burst small.
+            let limited = RateLimiter.global.bytesPerSecond > 0 || (limiter?.bytesPerSecond ?? 0) > 0
+            for _ in 0..<min(limited ? min(2, concurrency) : concurrency, jobs.count) { addNext() }
             while let size = try await group.next() {
                 done += 1
                 bytes += size

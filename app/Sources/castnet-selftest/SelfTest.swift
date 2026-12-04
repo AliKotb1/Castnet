@@ -217,6 +217,135 @@ struct SelfTest {
         m.settings.duplicateAction = .ask
         m.onDuplicate = nil
 
+        print("== speed limiter")
+        func sample(_ item: DownloadItem, over seconds: Double) async -> Int64 {
+            let from = item.received
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1e9))
+            return item.received - from
+        }
+        m.settings.speedLimitEnabled = true
+        m.settings.speedLimitKBps = 1024
+        let one = m.add(DownloadRequest(url: "\(base)/progressive.mp4?limit=1", kind: .file))
+        _ = await waitUntil(5) { one.received > 0 }
+        var got = await sample(one, over: 3)
+        check(got > 2_000_000 && got < 4_200_000, "1 MB/s limit: about 3 MB in 3 seconds (\(got / 1000) KB)")
+        m.settings.speedLimitEnabled = false
+        check(await waitUntil(10) { one.state == .completed }, "limit turned off: the download finishes at full speed")
+        let own = m.add(DownloadRequest(url: "\(base)/progressive.mp4?limit=2", kind: .file))
+        own.speedLimitKBps = 512
+        _ = await waitUntil(5) { own.received > 0 }
+        got = await sample(own, over: 3)
+        check(got > 1_000_000 && got < 2_200_000, "a download's own 512 KB/s limit: about 1.5 MB in 3 seconds (\(got / 1000) KB)")
+        m.remove(own, deleteFiles: true)
+        let late = m.add(DownloadRequest(url: "\(base)/slow/progressive.mp4?limit=3", kind: .file))
+        _ = await waitUntil(5) { late.received > 1_000_000 }
+        m.settings.speedLimitEnabled = true
+        m.settings.speedLimitKBps = 512
+        try? await Task.sleep(nanoseconds: 500_000_000)
+        got = await sample(late, over: 3)
+        check(late.state == .running && got > 900_000 && got < 2_200_000,
+              "limit turned on mid-download: it slows to 512 KB/s (\(got / 1000) KB in 3 s)")
+        m.remove(late, deleteFiles: true)
+        m.settings.speedLimitKBps = 2048
+        let hls = m.add(DownloadRequest(url: "\(base)/hls-aes/master.m3u8?limit=4", kind: .hls))
+        _ = await waitUntil(5) { hls.received > 0 }
+        got = await sample(hls, over: 4)
+        check(got > 2_000_000 && got < 12_500_000, "HLS stream follows the limit too (\(got / 1000) KB in 4 s at 2 MB/s)")
+        m.remove(hls, deleteFiles: true)
+        m.settings.speedLimitEnabled = false
+        try? FileManager.default.removeItem(atPath: one.outputPaths.first ?? "")
+        m.remove(one)
+
+        print("== torrents and magnet links")
+        let single = Data("d8:announce9:http://t/4:infod6:lengthi5e4:name5:a.txt12:piece lengthi16384e6:pieces20:aaaaaaaaaaaaaaaaaaaaee".utf8)
+        let t1 = TorrentFile.parse(single)
+        check(t1?.name == "a.txt" && t1?.size == 5, "reads a single-file .torrent (\(t1?.name ?? "nil"))")
+        let multi = Data("d4:infod5:filesld6:lengthi3e4:pathl1:x5:b.mkveed6:lengthi4e4:pathl5:c.srteee4:name4:Show12:piece lengthi16384e6:pieces20:aaaaaaaaaaaaaaaaaaaaee".utf8)
+        let t2 = TorrentFile.parse(multi)
+        check(t2?.name == "Show" && t2?.size == 7 && t2?.files.map(\.path) == ["Show/x/b.mkv", "Show/c.srt"], "reads a multi-file .torrent")
+        check(TorrentFile.parse(Data("<html>Sign in</html>".utf8)) == nil && TorrentFile.parse(Data("d4:infoi1ee".utf8)) == nil,
+              "a web page or a broken file isn't a torrent")
+        let magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Big+Buck+Bunny&tr=udp%3A%2F%2Ft"
+        check(Magnet.isMagnet(magnet) && Magnet.infoHash(magnet) == "0123456789abcdef0123456789abcdef01234567"
+              && Magnet.displayName(magnet) == "Big Buck Bunny", "reads a magnet link's hash and name")
+        check(!Magnet.isMagnet("magnet:?dn=nothing") && !Magnet.isMagnet("https://x/y"), "a magnet without a hash isn't one")
+        check(FileCategory.downloadLink(fromClipboard: magnet) != nil, "a copied magnet link is caught")
+        check(DownloadKind.guess(for: URL(string: magnet)!) == .torrent && DownloadKind.guess(for: URL(string: "https://x/a.torrent")!) == .torrent,
+              "magnet links and .torrent addresses are torrents")
+        check(m.torrentAware(DownloadRequest(url: magnet, kind: .file)).kind == .torrent, "a magnet link sent as a file becomes a torrent")
+        var fromBrowser = DownloadRequest(url: "https://site/dl?id=7", kind: .file, filename: "ubuntu.iso.torrent")
+        check(m.torrentAware(fromBrowser).kind == .torrent, "a .torrent the browser hands over is downloaded as a torrent")
+        fromBrowser.filename = nil
+        fromBrowser.mime = "application/x-bittorrent"
+        check(m.torrentAware(fromBrowser).kind == .torrent, "…also when only its type says so")
+        m.settings.openTorrents = false
+        check(m.torrentAware(fromBrowser).kind == .file && m.torrentAware(DownloadRequest(url: magnet, kind: .file)).kind == .torrent,
+              "torrents turned off: a .torrent is saved as a file (a magnet link is still a torrent)")
+        m.settings.openTorrents = true
+        let mag = m.add(DownloadRequest(url: magnet, kind: .torrent), startNow: false)
+        check(mag.filename == "Big Buck Bunny" && mag.kind == .torrent, "a magnet download is named after the link (\(mag.filename))")
+        m.remove(mag)
+        let tfile = home.appendingPathComponent("show.torrent")
+        try? multi.write(to: tfile)
+        let local = m.add(DownloadRequest(url: tfile.absoluteString, kind: .torrent), startNow: false)
+        check(local.filename == "Show", "a .torrent file's download is named after the torrent (\(local.filename))")
+        m.remove(local)
+        let missing = m.add(DownloadRequest(url: "\(base)/no-such.torrent", kind: .file))
+        check(missing.kind == .torrent, "a .torrent address is added as a torrent")
+        _ = await waitUntil(15) { missing.state == .failed }
+        if Tools.find("aria2c") == nil {
+            check(missing.state == .failed && (missing.error ?? "").contains("torrent support"), "without aria2 it says torrent support is missing")
+        } else {
+            check(missing.state == .failed || missing.state == .expired, "a .torrent address that doesn't exist fails (\(missing.error ?? ""))")
+        }
+        m.remove(missing)
+
+        // A real torrent from a local seeder (test/torrent-lab.py): CASTNET_TEST_MAGNET is its magnet
+        // link, CASTNET_TEST_TORRENT_SHA the episode file's SHA-256. Needs aria2c on PATH.
+        let env = ProcessInfo.processInfo.environment
+        if let labMagnet = env["CASTNET_TEST_MAGNET"], Tools.find("aria2c") != nil {
+            print("== a real torrent (local seeder)")
+            m.settings.speedLimitEnabled = true
+            m.settings.speedLimitKBps = 1024
+            let t = m.add(DownloadRequest(url: labMagnet, kind: .torrent))
+            check(await waitUntil(30) { t.received > 1_500_000 }, "magnet link: the torrent's files start arriving (\(t.detail))")
+            check(t.filename == "Lab Show", "named after the torrent (\(t.filename))")
+            var got = await sample(t, over: 3)
+            check(got > 1_500_000 && got < 4_600_000, "the 1 MB/s limit holds for a torrent (\(got / 1000) KB in 3 s)")
+            m.pause(t)
+            let paused = t.received
+            check(t.state == .paused, "pauses")
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            m.resume(t)
+            check(await waitUntil(30) { t.state == .running && t.received > paused + 500_000 }, "resumes (\(paused / 1000) KB → \(t.received / 1000) KB)")
+            check(t.received >= paused, "continues where it stopped, not from zero")
+            m.settings.speedLimitKBps = 4096
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            got = await sample(t, over: 2)
+            check(got > 4_000_000 || t.state == .completed, "raising the limit speeds the running torrent up (\(got / 1000) KB in 2 s)")
+            m.settings.speedLimitEnabled = false
+            check(await waitUntil(60) { t.state == .completed }, "finishes (\(t.state.rawValue): \(t.error ?? t.detail))")
+            let folder = t.outputPaths.first ?? ""
+            let episode = folder + "/video/episode1.bin"
+            check(t.outputPaths.count == 1 && folder.hasSuffix("/Lab Show") && FileManager.default.fileExists(atPath: folder + "/notes.txt"),
+                  "the torrent's folder is in Downloads with its files (\(folder))")
+            if let want = env["CASTNET_TEST_TORRENT_SHA"] {
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: "/usr/bin/shasum")
+                p.arguments = ["-a", "256", episode]
+                let pipe = Pipe(); p.standardOutput = pipe
+                try? p.run(); p.waitUntilExit()
+                let have = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).prefix(64)
+                check(have == want, "the file is exact (SHA-256 matches)")
+            }
+            let leftovers = ((try? FileManager.default.contentsOfDirectory(atPath: (folder as NSString).deletingLastPathComponent)) ?? [])
+                .filter { $0.hasSuffix(".aria2") || $0.hasSuffix(".torrent") }
+            check(leftovers.isEmpty, "no aria2 files left in Downloads (\(leftovers.joined(separator: ", ")))")
+            check(t.total == 25_168_824 && t.received == t.total, "size shown is the whole torrent (\(t.total ?? 0))")
+            try? FileManager.default.removeItem(atPath: folder)
+            m.remove(t)
+        }
+
         print("== batch download and export")
         let batch = m.addBatch(["\(base)/vonly.webm?solo=1", "\(base)/files/a.zip", "\(base)/files/b.zip", "ftp://x/y.zip"], startNow: false)
         check(batch.added == 2 && batch.skipped == 2, "adds new links, skips ones in the list and non-http (\(batch.added) added, \(batch.skipped) skipped)")

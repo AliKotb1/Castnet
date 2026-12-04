@@ -76,7 +76,8 @@ const ff = {
   icons: base.icons,
   action: base.action,
   background: { scripts: ['background.bundle.js'] },
-  permissions: base.permissions.filter((p) => p !== 'scripting'),
+  // webRequestBlocking: downloads are stopped at their headers, before Firefox starts them.
+  permissions: [...base.permissions.filter((p) => !['scripting', 'downloads.ui'].includes(p)), 'webRequestBlocking'],
   host_permissions: base.host_permissions,
   content_scripts: base.content_scripts,
   web_accessible_resources: webAccessible,
@@ -97,7 +98,7 @@ const sf = {
   icons: base.icons,
   action: base.action,
   background: { scripts: ['background.bundle.js'], persistent: false },
-  permissions: base.permissions.filter((p) => !['downloads', 'notifications', 'scripting'].includes(p)),
+  permissions: base.permissions.filter((p) => !['downloads', 'downloads.ui', 'notifications', 'scripting'].includes(p)),
   host_permissions: base.host_permissions,
   content_scripts: base.content_scripts,
   web_accessible_resources: webAccessible,

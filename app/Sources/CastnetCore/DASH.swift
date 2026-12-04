@@ -282,7 +282,7 @@ public final class DASHEngine: AsyncEngine {
 
     public override func run() async throws -> [URL] {
         guard let url = URL(string: request.url) else { throw CastnetError.invalid("Bad URL") }
-        let fetcher = SegmentFetcher(ctx: ctx, concurrency: config.segmentConcurrency)
+        let fetcher = SegmentFetcher(ctx: ctx, concurrency: config.segmentConcurrency, limiter: config.limiter)
         report(0, nil, "Reading manifest…")
         let (videoJobs, audioJobs, label) = try await planJobs(url: url, fetcher: fetcher)
         guard !videoJobs.isEmpty || !audioJobs.isEmpty else { throw CastnetError.invalid("No downloadable representations in manifest") }

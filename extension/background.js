@@ -11,7 +11,7 @@
 
 import {
   KIND, classifyResponse, normalizeMediaUrl, extOf, looksLikeSegment, hasRangeParam, PROBE_EXT,
-  sanitizeFilename, humanDuration,
+  sanitizeFilename, humanDuration, filenameFromDisposition,
 } from './lib/detect.js';
 import { parseM3U8, parseMPD } from './lib/manifests.js';
 import { probeUrl } from './lib/probe.js';
@@ -43,8 +43,8 @@ const DEFAULT_SETTINGS = {
     'pdf doc docx xls xlsx ppt pptx odt ods odp rtf epub csv',
   // PDF links open in the browser's viewer, which isn't a download; catch the click instead.
   catchPdfLinks: true,
-  // When Castnet can't fetch a download itself, the browser finishes it and Castnet takes the file.
-  adoptBrowserDownloads: true,
+  // Magnet links open in Castnet (it downloads the torrent) instead of another torrent app.
+  catchMagnets: true,
   minCatchSizeKB: 512,
   minMediaSizeKB: 300,
   showOverlay: true,
@@ -71,7 +71,6 @@ const isSiteUrl = (url) => /^https?:/.test(url || '') && hostMatches(hostOf(url)
 /** tabId -> { items: Map<key,item>, children: Set<url>, verified: Set<url>, pageKey, saveTimer } */
 const tabs = new Map();
 const pending = new Map();      // requestId -> { headers, method }
-const recentPosts = new Map();  // url -> time of a top-level POST (can't be replayed)
 const ownDownloads = new Set(); // download ids we started
 const siteCache = new Map();    // canonical page URL -> { status, data, error, ts, promise }
 const linkNames = new Map();    // url -> { name, ts } from <a download="name">
@@ -117,7 +116,7 @@ function scheduleSave(tabId) {
     session.set({
       [`t:${tabId}`]: { pageKey: st.pageKey, children: [...st.children].slice(-300), items: [...st.items.values()] },
     }).catch(() => {});
-  }, 400);
+  }, 1000);
 }
 
 function clearTab(tabId, keepUrl) {
@@ -369,13 +368,6 @@ async function verifyCandidate(tabId, frameId, url, source) {
 // ---------------------------------------------------------------- webRequest sniffing
 
 if (HAS_WEBREQUEST) {
-chrome.webRequest.onBeforeRequest.addListener((d) => {
-  if (d.method === 'POST' && (d.type === 'main_frame' || d.type === 'sub_frame')) {
-    recentPosts.set(d.url, Date.now());
-    if (recentPosts.size > 50) recentPosts.delete(recentPosts.keys().next().value);
-  }
-}, { urls: ['http://*/*', 'https://*/*'], types: ['main_frame', 'sub_frame'] });
-
 chrome.webRequest.onSendHeaders.addListener((d) => {
   if (d.tabId < 0) return;
   pending.set(d.requestId, { headers: d.requestHeaders, method: d.method });
@@ -465,12 +457,13 @@ async function getAppStatus(force = false) {
   return appStatus;
 }
 
-async function cookiesFor(urls) {
+/** The browser's cookies for these addresses (storeId: a Firefox/Zen container's own cookies). */
+async function cookiesFor(urls, storeId = null) {
   const seen = new Map();
   for (const url of new Set(urls)) {
     if (!url || !/^https?:/i.test(url)) continue;
     try {
-      for (const c of (await chrome.cookies?.getAll({ url })) || []) {
+      for (const c of (await chrome.cookies?.getAll(storeId ? { url, storeId } : { url })) || []) {
         const k = `${c.domain}|${c.path}|${c.name}`;
         if (!seen.has(k)) {
           seen.set(k, {
@@ -671,8 +664,7 @@ async function startItemDownload(tabId, action) {
   }
   if (item.kind === KIND.FILE && !audio) {
     if (!chrome.downloads) { await chrome.tabs.create({ url: item.url }); return { ok: true, via: 'browser' }; }
-    const id = await chrome.downloads.download({ url: item.url, filename: request.filename, conflictAction: 'uniquify' });
-    ownDownloads.add(id);
+    await browserDownload({ url: item.url, filename: request.filename, conflictAction: 'uniquify' });
     return { ok: true, via: 'browser' };
   }
   return { ok: false, error: 'This video needs the Castnet app. Open Castnet, then try again.' };
@@ -712,7 +704,7 @@ async function downloadUrls(list, { referer, pageUrl } = {}) {
     const cookies = await cookiesFor([...list.map((l) => l.url), pageUrl]);
     const requests = list.map((l) => {
       const ext = extOf(l.url);
-      const kind = ext === 'm3u8' ? KIND.HLS : ext === 'mpd' ? KIND.DASH : KIND.FILE;
+      const kind = /^magnet:/i.test(l.url) ? KIND.TORRENT : ext === 'm3u8' ? KIND.HLS : ext === 'mpd' ? KIND.DASH : KIND.FILE;
       const host = hostOf(l.url);
       return {
         url: l.url, kind, filename: l.name ? sanitizeFilename(l.name) : (linkNames.get(l.url)?.name || null), pageUrl,
@@ -726,10 +718,9 @@ async function downloadUrls(list, { referer, pageUrl } = {}) {
     } catch { /* fall back below */ }
   }
   for (const l of list) {
-    if (['m3u8', 'mpd'].includes(extOf(l.url))) continue;
+    if (['m3u8', 'mpd'].includes(extOf(l.url)) || /^magnet:/i.test(l.url)) continue;
     if (!chrome.downloads) { chrome.tabs.create({ url: l.url, active: false }); continue; }
-    const id = await chrome.downloads.download({ url: l.url, conflictAction: 'uniquify' }).catch(() => null);
-    if (id != null) ownDownloads.add(id);
+    await browserDownload({ url: l.url, conflictAction: 'uniquify' }).catch(() => null);
   }
   return { ok: true, via: 'browser', count: list.length };
 }
@@ -911,6 +902,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       case 'setSettings':
         settings = { ...settings, ...(msg.settings || {}) };
         await chrome.storage.local.set({ settings });
+        browserDownloadsUi(false);   // hidden while downloads go to Castnet, shown when that's off
         return { settings };
       case 'toggleSite': {
         const h = (msg.host || '').toLowerCase().replace(/^www\./, '');
@@ -950,6 +942,21 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           // No separate check here: Castnet's own download is the only fetch, so a link that works
           // once isn't used up. If Castnet gets no data from it, the page opens it after all.
           const res = await sendNative({ type: 'download', request, waitForData: true }, 120000);
+          return { ok: !!res?.ok };
+        } catch {
+          return { ok: false };
+        }
+      }
+      case 'magnet': {
+        // A click on a magnet link (see content.js): Castnet downloads the torrent. If it isn't
+        // running, the page hands the link to the Mac's torrent app as usual.
+        const url = msg.url || '';
+        const pageUrl = sender.tab?.url || null;
+        if (!/^magnet:\?/i.test(url) || !settings.catchDownloads || settings.catchMagnets === false || isDisabledUrl(pageUrl || '')) {
+          return { ok: false };
+        }
+        try {
+          const res = await sendNative({ type: 'download', request: { url, kind: KIND.TORRENT, pageUrl, referer: pageUrl }, confirm: true });
           return { ok: !!res?.ok };
         } catch {
           return { ok: false };
@@ -1051,6 +1058,79 @@ chrome.contextMenus?.onClicked.addListener(async (info, tab) => {
 });
 
 // ---------------------------------------------------------------- download takeover
+//
+// Like IDM and FDM: a download Castnet can take never stays in the browser, and the file is fetched
+// once, by Castnet.
+//  • Firefox family: the answer is recognized as a download from its headers and the request is
+//    cancelled right there (blocking webRequest), so the browser never starts a download at all.
+//  • Chrome family: extensions can't block at that stage, so the download is cancelled and erased
+//    the moment it's created, and the browser's download bubble stays hidden while Castnet takes over.
+//    Anything the header check misses in Firefox is caught the same way.
+// Castnet asks for the address the click started at (sites that sign links afresh, such as learning
+// sites and cloud storage, then hand it a new one), with the page's headers, cookies and, for forms,
+// the form data. If Castnet can't get the file, the browser downloads it after all.
+// The browser keeps: ⌥ Option-clicks, sites where Castnet is off, private windows, files the page made
+// itself (blob:, data:), uploads of files, and (if you chose a list) other file types.
+
+const IS_FIREFOX = typeof chrome.runtime.getBrowserInfo === 'function';
+const CAN_BLOCK = IS_FIREFOX && HAS_WEBREQUEST;
+const CAN_HIDE_UI = typeof chrome.downloads?.setUiOptions === 'function';
+const NAV_FILTER = { urls: ['http://*/*', 'https://*/*'], types: ['main_frame', 'sub_frame'] };
+const navs = new Map();       // requestId -> navigation (first address, form data, last method)
+const navByUrl = new Map();   // final address -> download answer seen on the network
+const givenBack = new Map();  // address -> time: handed back to the browser, don't take it again
+const freshTabs = new Map();  // tabId -> time it was opened (a link opened in a new tab just for a download)
+
+const trim = (m, max) => { while (m.size > max) m.delete(m.keys().next().value); };
+
+// Not downloads: what browsers show or run themselves.
+const SHOWN_TYPES = /^application\/(json|.*\+json|javascript|x-javascript|ecmascript|xml|.*\+xml|xhtml|pdf|x-protobuf|wasm|x-www-form-urlencoded|ocsp-|pkix|x-x509|x-pem|x-xpinstall|x-chrome-extension|x-mpegurl|vnd\.apple\.mpegurl|dash\+xml|vnd\.ms-sstr\+xml|csp-report|reports\+json|grpc|signed-exchange|x-ndjson)/i;
+
+/** A navigation's answer that the browser would save as a file (not show): its name, size and type. */
+function downloadAnswer(d) {
+  if (d.statusCode !== 200 && d.statusCode !== 206) return null;
+  const h = {};
+  for (const x of d.responseHeaders || []) h[x.name.toLowerCase()] = x.value || '';
+  const disposition = h['content-disposition'] || '';
+  const type = (h['content-type'] || '').split(';')[0].trim().toLowerCase();
+  const attachment = /^\s*attachment/i.test(disposition);
+  const isFile = attachment || (/^application\//.test(type) && !SHOWN_TYPES.test(type));
+  if (!isFile) return null;
+  let size = null;
+  const range = /\/(\d+)\s*$/.exec(h['content-range'] || '');
+  if (range) size = Number(range[1]);
+  else if (/^\d+$/.test((h['content-length'] || '').trim())) size = Number(h['content-length']);
+  return { filename: filenameFromDisposition(disposition), size, mime: type || null };
+}
+
+function bytesToBase64(bytes) {
+  let s = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+
+/** Form data that can be sent again: { body (base64), text, contentType } or null (file uploads can't). */
+function replayableBody(rb) {
+  if (!rb || rb.error) return null;
+  if (rb.formData) {
+    const p = new URLSearchParams();
+    for (const [k, vs] of Object.entries(rb.formData)) for (const v of [].concat(vs)) p.append(k, v);
+    const text = p.toString();
+    return { body: bytesToBase64(new TextEncoder().encode(text)), text, contentType: 'application/x-www-form-urlencoded' };
+  }
+  if (Array.isArray(rb.raw) && rb.raw.length && rb.raw.every((r) => r.bytes)) {
+    const parts = rb.raw.map((r) => new Uint8Array(r.bytes));
+    const all = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+    let o = 0;
+    for (const p of parts) { all.set(p, o); o += p.length; }
+    return { body: bytesToBase64(all), text: null, contentType: null };
+  }
+  return null;
+}
+
+function catchTypes() {
+  return new Set(settings.catchExtensions.toLowerCase().split(/[\s,;|]+/).filter(Boolean));
+}
 
 const MIME_EXT = {
   'application/zip': 'zip', 'application/x-zip-compressed': 'zip', 'application/x-rar-compressed': 'rar',
@@ -1058,99 +1138,227 @@ const MIME_EXT = {
   'application/x-gzip': 'gz', 'application/x-tar': 'tar', 'application/x-apple-diskimage': 'dmg',
   'application/x-iso9660-image': 'iso', 'application/vnd.android.package-archive': 'apk',
   'application/x-msdownload': 'exe', 'application/x-msi': 'msi', 'application/x-bittorrent': 'torrent',
-  'video/mp4': 'mp4', 'video/webm': 'webm', 'video/x-matroska': 'mkv', 'video/quicktime': 'mov',
-  'audio/mpeg': 'mp3', 'audio/mp4': 'm4a', 'audio/flac': 'flac', 'audio/wav': 'wav',
+  'application/pdf': 'pdf', 'video/mp4': 'mp4', 'video/webm': 'webm', 'video/x-matroska': 'mkv',
+  'video/quicktime': 'mov', 'audio/mpeg': 'mp3', 'audio/mp4': 'm4a', 'audio/flac': 'flac', 'audio/wav': 'wav',
 };
 
-function catchExtSet() {
-  return new Set(settings.catchExtensions.toLowerCase().split(/[\s,;|]+/).filter(Boolean));
+const wasGivenBack = (url) => { const t = givenBack.get(url); return !!t && Date.now() - t < 120000; };
+
+/** Whether Castnet takes this download. Uses up an ⌥ Option-click, so call it once per download. */
+function shouldTake({ url, filename, size, mime, pageUrl, incognito }) {
+  if (!settings.catchDownloads) return false;
+  if (Date.now() < bypassUntil) { bypassUntil = 0; return false; }   // ⌥ Option-click keeps it in the browser
+  if (incognito || !/^https?:/i.test(url || '') || wasGivenBack(url)) return false;
+  if (isDisabledUrl(pageUrl || url)) return false;
+  const isTorrent = /\.torrent$/i.test(filename || '') || extOf(url) === 'torrent' || /bittorrent/i.test(mime || '');
+  if (isTorrent && settings.catchMagnets === false) return false;   // torrents stay with the browser's torrent app
+  if (!settings.catchAll) {
+    const nameExt = (/\.([a-z0-9]{1,8})$/i.exec(filename || '')?.[1] || '').toLowerCase();
+    const ext = nameExt || extOf(url) || MIME_EXT[(mime || '').toLowerCase()] || '';
+    if (!catchTypes().has(ext)) return false;
+    if (size > 0 && size < settings.minCatchSizeKB * 1024 && ext !== 'torrent') return false;   // .torrent files are tiny
+  }
+  return true;
 }
 
-// Greedy by default: every download the browser starts goes to Castnet. Castnet downloads it itself
-// when it can fetch the same file. When only the browser can (a file the page made itself, a form
-// download, a one-time link, or one that finished before the browser reported it), the browser
-// finishes it and Castnet takes the finished file. Left alone: ⌥ Option-clicks, sites where Castnet
-// is off, private windows, and (if you chose a list) other file types.
+// The browser's own download bubble/shelf (Chrome family) stays hidden while Castnet takes downloads,
+// and shows again whenever the browser keeps one.
+let uiHidden = null;
+let uiTimer = null;
+function browserDownloadsUi(show) {
+  if (!CAN_HIDE_UI) return;
+  clearTimeout(uiTimer);
+  const hide = !show && settings.catchDownloads;
+  if (uiHidden === hide) return;
+  uiHidden = hide;
+  chrome.downloads.setUiOptions({ enabled: !hide }).catch(() => { uiHidden = null; });
+}
+async function hideUiWhenIdle() {
+  clearTimeout(uiTimer);
+  uiTimer = setTimeout(async () => {
+    const busy = await chrome.downloads.search({ state: 'in_progress' }).catch(() => []);
+    if (!busy.some((d) => !d.paused)) browserDownloadsUi(false);
+  }, 20000);
+}
+ready.then(() => browserDownloadsUi(false));
+
+if (HAS_WEBREQUEST && chrome.downloads) {
+  chrome.webRequest.onBeforeRequest.addListener((d) => {
+    const n = navs.get(d.requestId);
+    if (n) { n.method = d.method; return; }   // a redirect: keep where the click started
+    navs.set(d.requestId, {
+      startUrl: d.url, startMethod: d.method, method: d.method, form: d.method === 'POST' ? replayableBody(d.requestBody) : null,
+      tabId: d.tabId, frameId: d.frameId, pageUrl: d.documentUrl || d.initiator || d.originUrl || null,
+      cookieStoreId: d.cookieStoreId || null, incognito: !!d.incognito,
+    });
+    trim(navs, 400);
+  }, NAV_FILTER, ['requestBody']);
+
+  const onNavHeaders = (d) => {
+    const n = navs.get(d.requestId);
+    if (!n || d.tabId < 0) return undefined;
+    // <a download> asks for a download whatever the type (a video, an image, a page).
+    const named = linkNames.get(d.url) || linkNames.get(n.startUrl);
+    const answer = downloadAnswer(d) || (named && Date.now() - named.ts < 30000 && d.statusCode >= 200 && d.statusCode < 300
+      ? { filename: null, size: null, mime: null } : null);
+    if (!answer) return undefined;
+    if (named?.name) answer.filename = named.name;
+    const sent = pending.get(d.requestId);
+    const found = {
+      ...n, url: d.url, method: d.method || n.method, ...answer,
+      headers: pickHeaders(sent?.headers), ts: Date.now(),
+    };
+    navByUrl.set(d.url, found);
+    trim(navByUrl, 100);
+    if (!CAN_BLOCK) return undefined;
+    // Firefox: stop it before it becomes a download. A form that can't be sent again stays in the browser.
+    // Left to the browser here (⌥ Option-click, site turned off…) means left to it in onCreated too.
+    if ((n.startMethod !== 'GET' && !n.form && d.method !== 'GET') || !shouldTake({ ...found, incognito: n.incognito || d.incognito })) {
+      found.left = true;
+      if (d.type === 'main_frame') closeTabIfOnlyForDownload(d.tabId);   // the browser's download outlives the tab
+      return undefined;
+    }
+    found.taken = true;
+    takeOver(found, null);
+    if (d.type === 'main_frame') closeTabIfOnlyForDownload(d.tabId);
+    return { cancel: true };
+  };
+  chrome.webRequest.onHeadersReceived.addListener(onNavHeaders, NAV_FILTER,
+    CAN_BLOCK ? ['blocking', 'responseHeaders'] : ['responseHeaders']);
+  const navDone = (d) => navs.delete(d.requestId);
+  chrome.webRequest.onCompleted.addListener(navDone, NAV_FILTER);
+  chrome.webRequest.onErrorOccurred.addListener(navDone, NAV_FILTER);
+}
+
+// A link opened in a new tab only to download (Firefox): close that empty tab, as browsers do.
+chrome.tabs.onCreated.addListener((t) => { freshTabs.set(t.id, Date.now()); trim(freshTabs, 50); });
+chrome.tabs.onRemoved.addListener((id) => freshTabs.delete(id));
+function closeTabIfOnlyForDownload(tabId) {
+  const opened = freshTabs.get(tabId);
+  if (!opened || Date.now() - opened > 15000) return;
+  setTimeout(async () => {
+    const t = await chrome.tabs.get(tabId).catch(() => null);
+    if (t && (!t.url || /^about:(blank|newtab|home)$/.test(t.url))) {
+      chrome.tabs.remove(tabId).catch(() => {});
+    }
+  }, 1000);
+}
+
+// Chrome family (and anything Firefox's header check missed): cancel the browser's download at once.
 chrome.downloads?.onCreated.addListener(async (dl) => {
   await ready;
-  if (!settings.catchDownloads || ownDownloads.has(dl.id) || dl.byExtensionId === chrome.runtime.id) return;
-  // Option(Alt)-click on a link = "let the browser download it" (the Option key keeps it in the browser).
-  if (Date.now() < bypassUntil) { bypassUntil = 0; return; }
-  if (dl.incognito) return;
-  const url = dl.finalUrl || dl.url;
-  if (isDisabledUrl(dl.referrer || url)) return;
-  const named = linkNames.get(url)?.name || '';
-  if (!settings.catchAll) {
-    const nameExt = (/\.([a-z0-9]{1,8})$/i.exec(dl.filename || named)?.[1] || '').toLowerCase();
-    const ext = nameExt || extOf(url) || MIME_EXT[(dl.mime || '').toLowerCase()] || '';
-    if (!catchExtSet().has(ext)) return;
-    if (dl.totalBytes > 0 && dl.totalBytes < settings.minCatchSizeKB * 1024) return;
-  }
-  const postedAt = recentPosts.get(url);
-  if (!/^https?:/i.test(url) || dl.state === 'complete' || (postedAt && Date.now() - postedAt < 60000)) {
-    return adoptWhenDone(dl);   // only the browser can fetch it, or it already did
-  }
-
-  // The browser's download is NOT paused: pausing drops its connection, and links that work only
-  // once (learning sites, signed storage) can't be resumed. It keeps going until Castnet has really
-  // received data. The bridge starts Castnet if it isn't running.
-  const filename = (dl.filename || '').split(/[\\/]/).pop() || named || null;
-  const request = {
-    url, kind: KIND.FILE, filename, pageUrl: dl.referrer || null, referer: dl.referrer || null,
-    userAgent: navigator.userAgent, headers: dl.referrer ? { Referer: dl.referrer } : {},
-    cookies: await cookiesFor([url, dl.referrer]), size: dl.totalBytes > 0 ? dl.totalBytes : (dl.fileSize > 0 ? dl.fileSize : null),
-    mime: dl.mime || null,
+  if (ownDownloads.has(dl.id) || dl.byExtensionId === chrome.runtime.id || wasGivenBack(dl.url)) return;
+  const url = dl.finalUrl || dl.url || '';
+  const seen = navByUrl.get(url) || navByUrl.get(dl.url);
+  if (seen?.taken) return;   // already taken from the network (Firefox)
+  if (seen?.left && Date.now() - seen.ts < 60000) { browserDownloadsUi(true); return; }   // Firefox already chose the browser
+  // The name the page gave (<a download>, the server's), else the browser's (which Firefox may have changed).
+  const filename = linkNames.get(url)?.name || linkNames.get(dl.url)?.name || seen?.filename || (dl.filename || '').split(/[\\/]/).pop() || null;
+  const info = {
+    url, filename, size: dl.totalBytes > 0 ? dl.totalBytes : seen?.size ?? null, mime: dl.mime || seen?.mime || null,
+    pageUrl: dl.referrer || seen?.pageUrl || null, incognito: dl.incognito,
   };
-  try {
-    // verify: Castnet first checks it gets real data from the link, matching what the browser gets.
-    // waitForData: the answer comes only once Castnet's own download has received data.
-    const res = await sendNative({ type: 'download', request, verify: true, waitForData: true }, 120000);
-    if (res?.ok) {
-      // Castnet has it: drop the browser's copy (finished or not), so the file isn't saved twice.
-      const [now] = await chrome.downloads.search({ id: dl.id }).catch(() => []);
-      if (now?.state === 'complete') await chrome.downloads.removeFile(dl.id).catch(() => {});
-      else await chrome.downloads.cancel(dl.id).catch(() => {});
-      await chrome.downloads.erase({ id: dl.id }).catch(() => {});
-      return;
+  const formOk = !seen || seen.startMethod === 'GET' || seen.form || seen.method === 'GET';
+  if (dl.state === 'complete' || !formOk || !shouldTake(info)) {
+    browserDownloadsUi(true);   // the browser keeps this one: let it be seen
+    return;
+  }
+  // Cancel first, ask questions later: every millisecond is data the browser fetches for nothing.
+  chrome.downloads.cancel(dl.id).catch(() => {}).finally(async () => {
+    // A small file can finish before the cancel lands: Castnet has it, so the browser's copy goes.
+    const [now] = await chrome.downloads.search({ id: dl.id }).catch(() => []);
+    if (now?.state === 'complete') await chrome.downloads.removeFile(dl.id).catch(() => {});
+    chrome.downloads.erase({ id: dl.id }).catch(() => {});
+  });
+  let found = seen;
+  for (let i = 0; !found && i < 5; i++) {   // the network record can arrive a moment after the download
+    await new Promise((r) => setTimeout(r, 100));
+    found = navByUrl.get(url) || navByUrl.get(dl.url);
+  }
+  takeOver({
+    ...(found || {}), url, startUrl: found?.startUrl || dl.url || url, startMethod: found?.startMethod || 'GET',
+    method: found?.method || 'GET', filename, size: info.size, mime: info.mime, pageUrl: info.pageUrl,
+    cookieStoreId: dl.cookieStoreId || found?.cookieStoreId || null,
+  }, dl);
+});
+
+/** Hands a download to Castnet; if Castnet can't get the file, the browser downloads it after all. */
+async function takeOver(c, dl) {
+  const pageUrl = c.pageUrl || null;
+  const headers = { ...(c.headers || {}) };
+  if (pageUrl && !Object.keys(headers).some((k) => k.toLowerCase() === 'referer')) headers.Referer = pageUrl;
+  const base = {
+    kind: KIND.FILE, filename: c.filename ? sanitizeFilename(c.filename) : null, pageUrl, referer: headers.Referer || headers.referer || pageUrl,
+    userAgent: navigator.userAgent, size: c.size || null, mime: c.mime || null,
+    cookies: await cookiesFor([c.startUrl, c.url, pageUrl], c.cookieStoreId),
+  };
+  // What to ask for, best first. A link that was redirected: the first address (a fresh signed link),
+  // then the final one. A form: the address it redirected to, else the form sent again.
+  const tries = [];
+  const add = (url, form) => {
+    if (/^https?:/i.test(url || '') && !tries.some((t) => t.url === url && !!t.form === !!form)) tries.push({ url, form });
+  };
+  if (c.startMethod === 'GET') { add(c.startUrl); add(c.url); }
+  else {
+    if (c.method === 'GET' && c.url !== c.startUrl) add(c.url);
+    if (c.form) add(c.startUrl, c.form);
+  }
+  let res = null;
+  for (const [i, t] of tries.entries()) {
+    const h = { ...headers };
+    if (t.form?.contentType) {
+      for (const k of Object.keys(h)) if (k.toLowerCase() === 'content-type') delete h[k];
+      h['Content-Type'] = t.form.contentType;
     }
-  } catch { /* fall through */ }
-  await adoptWhenDone(dl);   // the browser's download was never touched; Castnet takes the file when it's done
-});
-
-/** Castnet takes the file once the browser has finished it (see onCreated). */
-async function adoptWhenDone(dl) {
-  if (!settings.adoptBrowserDownloads) return;
-  await session.set({ [`adopt:${dl.id}`]: Date.now() });   // survives the background restarting
-  const [now] = await chrome.downloads.search({ id: dl.id }).catch(() => []);
-  if (now?.state === 'complete') adoptNow(dl.id);           // it finished before we could watch for it
+    if (!t.form) for (const k of Object.keys(h)) if (['content-type', 'origin'].includes(k.toLowerCase())) delete h[k];
+    const request = { ...base, url: t.url, headers: h, ...(t.form ? { method: 'POST', body: t.form.body } : {}) };
+    try {
+      // waitForData: the answer comes once Castnet's download has really received data (or was
+      // cancelled in its Download File Info window). Only the first try asks; later ones reuse that answer.
+      res = await sendNative({ type: 'download', request, waitForData: true, confirm: i === 0 }, 150000);
+    } catch (e) {
+      res = { ok: false, unreachable: true, error: String(e.message || e) };
+    }
+    if (res?.ok || res?.unreachable) break;
+  }
+  if (res?.ok) return;
+  giveBack(c, res?.error);
 }
 
-const adopting = new Set();
-async function adoptNow(id) {
-  const key = `adopt:${id}`;
-  if (adopting.has(id) || !(await session.get(key))?.[key]) return;
-  adopting.add(id);
-  await session.remove(key);
-  const [d] = await chrome.downloads.search({ id }).catch(() => []);
-  if (!d || d.state !== 'complete' || !d.filename || d.exists === false) { adopting.delete(id); return; }
-  // Never take an empty or incomplete file (a failed download that the browser marked finished).
-  const size = d.fileSize > 0 ? d.fileSize : d.bytesReceived;
-  if (!(size > 0) || (d.totalBytes > 0 && d.bytesReceived > 0 && d.bytesReceived < d.totalBytes)) { adopting.delete(id); return; }
-  const url = d.finalUrl || d.url || '';
+/** Castnet couldn't take it: the browser downloads it (shown, and never taken again). */
+async function giveBack(c, why) {
+  const now = Date.now();
+  for (const u of [c.startUrl, c.url]) if (u) givenBack.set(u, now);
+  trim(givenBack, 100);
+  browserDownloadsUi(true);
+  const form = c.startMethod !== 'GET' && c.method !== 'GET' ? c.form : null;
+  const opts = { url: c.method === 'GET' ? (c.startMethod === 'GET' ? c.startUrl : c.url) : c.startUrl, conflictAction: 'uniquify' };
+  if (c.filename) opts.filename = sanitizeFilename(c.filename);
+  if (form?.text != null) { opts.method = 'POST'; opts.body = form.text; opts.headers = [{ name: 'Content-Type', value: form.contentType }]; }
+  else if (c.startMethod !== 'GET' && c.method !== 'GET') { notify('Castnet', why || 'Castnet couldn’t download this file.'); return; }
+  if (IS_FIREFOX && c.cookieStoreId) opts.cookieStoreId = c.cookieStoreId;
   try {
-    const res = await sendNative({ type: 'adopt', path: d.filename, url: /^https?:/i.test(url) ? url : '', pageUrl: d.referrer || null }, 30000);
-    if (res?.ok) await chrome.downloads.erase({ id }).catch(() => {});   // it now lives in Castnet
-  } catch { /* the browser keeps listing it */ }
-  adopting.delete(id);
+    await browserDownload(opts);
+  } catch {
+    try { delete opts.filename; await browserDownload(opts); } catch { notify('Castnet', why || 'Castnet couldn’t download this file.'); }
+  }
 }
 
-chrome.downloads?.onChanged.addListener(async (delta) => {
-  if (delta.state?.current !== 'complete') return;
-  adoptNow(delta.id);
-});
+/** A download the browser itself should do (Castnet leaves it alone and its bubble shows it). */
+async function browserDownload(opts) {
+  givenBack.set(opts.url, Date.now());   // set before it starts: onCreated can fire before the id is known
+  trim(givenBack, 100);
+  browserDownloadsUi(true);
+  if (opts.filename) opts.filename = sanitizeFilename(opts.filename);
+  const id = await chrome.downloads.download(opts);
+  ownDownloads.add(id);
+  return id;
+}
 
 chrome.downloads?.onChanged.addListener((delta) => {
-  if (delta.state?.current === 'complete' || delta.state?.current === 'interrupted') {
+  const st = delta.state?.current;
+  if (st === 'complete' || st === 'interrupted') {
     setTimeout(() => ownDownloads.delete(delta.id), 60000);
+    hideUiWhenIdle();
   }
 });

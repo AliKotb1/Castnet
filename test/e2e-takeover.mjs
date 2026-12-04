@@ -65,64 +65,80 @@ await sleep(1200);
 const ext = await ctx.newPage();
 await ext.goto(`chrome-extension://${EXT_ID}/popup/popup.html`);
 const browserList = () => ext.evaluate(() => new Promise((r) => chrome.downloads.search({}, r)));
+const uiCall = await ext.evaluate(() => chrome.downloads.setUiOptions({ enabled: false }).then(() => 'ok', (e) => String(e)));
+check(uiCall === 'ok', `the extension may hide Chrome's download bubble while Castnet takes downloads (${uiCall})`);
 
 const page = await ctx.newPage();
 await page.goto('http://127.0.0.1:8765/takeover.html');
 await sleep(800);
-for (const id of ['unknown', 'tiny', 'once', 'blob', 'pdf', 'canvas', 'oneuse', 'twouse']) {
-  await page.click(`#${id}`);
+await fetch('http://127.0.0.1:8765/__reset');
+const tabsBefore = ctx.pages().map((pg) => pg.url());
+for (const id of ['unknown', 'tiny', 'blob', 'pdf', 'canvas', 'oneuse', 'big', 'newtab', 'formsend', 'formsend2', 'magnet', 'torrentfile']) {
+  if (page.url().endsWith('/takeover.html')) await page.click(`#${id}`);
+  else { check(false, `the page navigated away before #${id}: ${page.url()}`); break; }
   await sleep(1500);
 }
+await page.click('#keep', { modifiers: ['Alt'] });
+await sleep(1500);
 const stayed = page.url().endsWith('/takeover.html');
+check(stayed, `the page stayed put after every click (${page.url()})`);
 
 // Castnet's side
+const TAKEN = ['notes.qqq', 'tiny.json', 'doc.pdf', 'week3-notes.pdf', 'Test-2-Review.pdf', 'big-video.mp4', 'new-tab.bin', 'grades.csv', 'report.bin'];
 let items = [];
-for (let i = 0; i < 60; i++) {
+for (let i = 0; i < 120; i++) {
   items = appItems();
-  if (items.filter((x) => x.state === 'completed').length >= 8) break;
+  if (TAKEN.every((n) => items.some((x) => x.filename === n && x.state === 'completed'))) break;
   await sleep(500);
 }
 const byName = (n) => items.find((x) => x.filename === n);
 const done = (n) => byName(n)?.state === 'completed';
-const unknown = byName('notes.qqq');
-check(done('notes.qqq'), `a file type that wasn't on the old list went to Castnet (${unknown?.state ?? 'missing'})`);
-check(unknown?.outputs?.[0] && sha(unknown.outputs[0]) === sha(path.join(media, 'aonly.mp4')), '…and Castnet saved the exact file');
+const same = (n, file) => done(n) && !!byName(n).outputs?.[0] && sha(byName(n).outputs[0]) === sha(path.join(media, file));
+check(same('notes.qqq', 'aonly.mp4'), `a file type that wasn't on the old list went to Castnet, exact file (${byName('notes.qqq')?.state ?? 'missing'})`);
 check(done('tiny.json'), `a 113-byte file went to Castnet (${byName('tiny.json')?.state ?? 'missing'})`);
-check(done('doc.pdf') && stayed, `a click on a PDF link went to Castnet and the page stayed put (${byName('doc.pdf')?.state ?? 'missing'})`);
-const canvas = byName('week3-notes.pdf');
-check(done('week3-notes.pdf') && sha(canvas.outputs[0]) === sha(path.join(media, 'aonly.mp4')),
-  `a download that redirects to signed storage (like Canvas) went to Castnet (${canvas?.state ?? 'missing'})`);
-// Only the browser could fetch these two; it finished them and Castnet took the files.
-const once = byName('once.webm'), made = byName('made-here.txt');
-check(done('once.webm') && sha(once.outputs[0]) === sha(path.join(media, 'vonly.webm')),
-  `the one-time link finished in the browser, then Castnet took the file (${once?.state ?? 'missing'})`);
-check(done('made-here.txt') && fs.readFileSync(made.outputs[0], 'utf8') === 'made by the page',
-  `the file the page made itself ended up in Castnet too (${made?.state ?? 'missing'})`);
-const castnetFolder = fs.realpathSync(path.join(home, 'Downloads'));
-check([once, made].every((x) => x?.outputs?.[0] && path.dirname(fs.realpathSync(x.outputs[0])) === castnetFolder), "…moved into Castnet's folder");
-
-// Links that work once or twice (like Canvas): the browser's download is never interrupted, so the
-// full file always ends up in Castnet, and nothing in Castnet is ever an empty file.
-const oneuse = byName('Test-2-Review.pdf'), twouse = byName('quiz.pdf');
-check(done('Test-2-Review.pdf') && sha(oneuse.outputs[0]) === sha(path.join(media, 'vonly.webm')),
-  `a link that works only once: the full file ended up in Castnet (${oneuse?.state ?? 'missing'}, ${oneuse?.total ?? 0} bytes)`);
-check(done('quiz.pdf') && sha(twouse.outputs[0]) === sha(path.join(media, 'aonly.mp4')),
-  `a link whose second fetch gives nothing: the full file ended up in Castnet (${twouse?.state ?? 'missing'}, ${twouse?.total ?? 0} bytes)`);
+check(done('doc.pdf'), `a click on a PDF link went to Castnet (${byName('doc.pdf')?.state ?? 'missing'})`);
+check(same('week3-notes.pdf', 'aonly.mp4'), `a download that redirects to storage went to Castnet (${byName('week3-notes.pdf')?.state ?? 'missing'})`);
+check(same('Test-2-Review.pdf', 'vonly.webm'), `a learning-site link whose signed token works once went to Castnet, full file (${byName('Test-2-Review.pdf')?.state ?? 'missing'})`);
+check(same('big-video.mp4', 'progressive.mp4'), `a big file went to Castnet (${byName('big-video.mp4')?.state ?? 'missing'})`);
+check(same('new-tab.bin', 'aonly.mp4'), `a link that opens in a new tab went to Castnet (${byName('new-tab.bin')?.state ?? 'missing'})`);
+const grades = byName('grades.csv');
+check(done('grades.csv') && fs.readFileSync(grades.outputs[0], 'utf8').includes('term,fall 2026'),
+  `a form download (POST) went to Castnet with the form's data (${grades?.state ?? 'missing'})`);
+check(same('report.bin', 'aonly.mp4'), `a form that redirects to the file went to Castnet (${byName('report.bin')?.state ?? 'missing'})`);
+check(!byName('made-here.txt') && !byName('kept-in-browser.bin'), 'the file the page made and the ⌥-click stayed out of Castnet');
+// Torrents: nobody seeds the test torrents, so they're only checked for arriving in Castnet as torrents.
+const hasAria2 = fs.existsSync(path.join(root, 'dist/Castnet.app/Contents/Helpers/aria2c'));
+check(!!byName('Test Magnet Show'), `a click on a magnet link went to Castnet (${byName('Test Magnet Show')?.state ?? 'missing'})`);
+if (hasAria2) {
+  check(!!byName('linux.iso') && byName('linux.iso').state !== 'failed',
+    `a .torrent download went to Castnet, which read the torrent (${byName('linux.iso')?.state ?? 'missing'}: ${byName('linux.iso')?.detail ?? ''})`);
+}
 const empty = items.filter((x) => x.state === 'completed' && !(x.outputs?.[0] && fs.statSync(x.outputs[0]).size > 0));
 check(empty.length === 0, `no download in Castnet is an empty file (${empty.map((x) => x.filename).join(', ') || 'none'})`);
-check(items.filter((x) => /Test-2-Review|quiz/.test(x.filename)).length === 2, 'each of them is listed once');
+for (const n of TAKEN) if (items.filter((x) => x.filename === n).length > 1) check(false, `${n} is listed more than once`);
+
+// Fetched once: the browser's cancelled request costs next to nothing.
+const st = await (await fetch('http://127.0.0.1:8765/__stats')).json();
+const bigSize = fs.statSync(path.join(media, 'progressive.mp4')).size;
+const sentBig = st.sent['big-video.mp4'] || 0;
+check(sentBig < bigSize * 1.1, `the big file was sent about once: ${(sentBig / bigSize).toFixed(2)}× its size`);
 
 // The app knows which extension version Chrome runs (it shows a banner when that's out of date).
 const extVersions = appCall({ type: 'ping' }).extensions || {};
 const ownVersion = JSON.parse(fs.readFileSync(path.join(root, 'dist/extensions/chrome/manifest.json'), 'utf8')).version;
 check(extVersions['com.google.Chrome'] === ownVersion, `the app knows Chrome runs extension ${extVersions['com.google.Chrome'] ?? 'unknown'}`);
 
-// The browser's side: nothing left behind, nothing saved twice.
+// The browser's side: none of Castnet's downloads, no copies; only what the browser had to keep.
 await sleep(1500);
 const list = await browserList();
-const names = ['notes.qqq', 'tiny.json', 'once.webm', 'made-here.txt', 'doc.pdf', 'week3-notes.pdf', 'Test-2-Review.pdf', 'quiz.pdf'];
-check(!list.some((d) => names.some((n) => (d.filename || '').endsWith(n))), "the browser's download list has none of them");
-check(fs.readdirSync(browserDownloads).filter((f) => !f.startsWith('.')).length === 0, "the browser's download folder is empty (no second copies)");
+check(!list.some((d) => TAKEN.some((n) => (d.filename || '').endsWith(n))), `the browser's download list has none of Castnet's (${list.map((d) => path.basename(d.filename || d.url)).join(', ') || 'empty'})`);
+const saved = fs.readdirSync(browserDownloads).filter((f) => !f.startsWith('.')).sort();
+// Without the torrent engine (a build made without aria2), Castnet hands the .torrent back to the browser.
+const expected = ['kept-in-browser.bin', ...(hasAria2 ? [] : ['linux.iso.torrent']), 'made-here.txt'];
+check(JSON.stringify(saved) === JSON.stringify(expected),
+  `the browser saved only ${expected.join(', ')} (${saved.join(', ') || 'nothing'})`);
+const tabsAfter = ctx.pages().map((pg) => pg.url());
+check(tabsAfter.length === tabsBefore.length, `no empty tab left behind (${tabsAfter.join(', ')})`);
 
 await ctx.close();
 appProc.kill();

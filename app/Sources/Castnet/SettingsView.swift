@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 import CastnetCore
 
 struct SettingsView: View {
@@ -40,6 +41,12 @@ struct SettingsView: View {
                 Text("Copy a link to a video, music, archive, program or PDF file anywhere, and Castnet offers to download it. macOS may ask whether Castnet can read the clipboard; choose Always Allow for Castnet under Privacy & Security in System Settings to stop the question.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
+            Section("Torrents") {
+                Toggle("Download magnet links and .torrent files as torrents", isOn: $manager.settings.openTorrents)
+                Text("Castnet downloads the torrent’s files itself, using the speed limit above, and stops sharing when they’re complete. Turn this off to save .torrent files as ordinary files instead.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                TorrentDefaultsRow()
+            }
             Section("Dialogs") {
                 Toggle("Show “Download File Info” before starting", isOn: $manager.settings.showDownloadInfoDialog)
                 Toggle("Show the progress window for each download", isOn: $manager.settings.showProgressDialog)
@@ -51,6 +58,7 @@ struct SettingsView: View {
                 ExtractorRow()
                 ComponentRow(name: "Video merging", detail: "ffmpeg \(ComponentRow.ffmpegVersion)", ok: manager.settings.ffmpegURL != nil)
                 ComponentRow(name: "JavaScript engine", detail: "QuickJS (for YouTube)", ok: Tools.find("qjs") != nil)
+                ComponentRow(name: "Torrents", detail: "aria2", ok: Tools.find("aria2c") != nil)
             }
             Section("Browsers") {
                 BrowserStatusView()
@@ -156,5 +164,45 @@ struct ExtractorRow: View {
                 Text(model.status).font(.caption).foregroundStyle(.secondary)
             }
         }
+    }
+}
+
+/// Whether macOS opens magnet links and .torrent files with Castnet, and a button to make it so.
+final class RefreshModel: ObservableObject { @Published var count = 0 }
+
+struct TorrentDefaultsRow: View {
+    @StateObject private var model = RefreshModel()
+    static let torrentType = UTType("org.bittorrent.torrent") ?? UTType(filenameExtension: "torrent") ?? .data
+
+    private var magnetIsCastnet: Bool {
+        NSWorkspace.shared.urlForApplication(toOpen: URL(string: "magnet:?xt=urn:btih:0000000000000000000000000000000000000000")!)?
+            .standardizedFileURL == Bundle.main.bundleURL.standardizedFileURL
+    }
+    private var torrentIsCastnet: Bool {
+        NSWorkspace.shared.urlForApplication(toOpen: Self.torrentType)?.standardizedFileURL == Bundle.main.bundleURL.standardizedFileURL
+    }
+
+    var body: some View {
+        let both = magnetIsCastnet && torrentIsCastnet
+        HStack {
+            Label(both ? "Magnet links and .torrent files open in Castnet" : "Another app opens magnet links or .torrent files",
+                  systemImage: both ? "checkmark.circle.fill" : "exclamationmark.circle")
+                .foregroundStyle(both ? Color.green : Color.secondary)
+            Spacer()
+            if !both {
+                Button("Open Them with Castnet") {
+                    let app = Bundle.main.bundleURL
+                    NSWorkspace.shared.setDefaultApplication(at: app, toOpenURLsWithScheme: "magnet") { _ in
+                        DispatchQueue.main.async { model.count += 1 }
+                    }
+                    NSWorkspace.shared.setDefaultApplication(at: app, toOpen: Self.torrentType) { _ in
+                        DispatchQueue.main.async { model.count += 1 }
+                    }
+                }
+            }
+        }
+        .id(model.count)
+        Text("The extension sends magnet links you click in the browser to Castnet either way. This covers links in other apps and .torrent files you open in Finder.")
+            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
     }
 }

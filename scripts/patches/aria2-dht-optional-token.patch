@@ -1,0 +1,19 @@
+--- a/src/DHTMessageFactoryImpl.cc	2026-12-04 14:04:48
++++ b/src/DHTMessageFactoryImpl.cc	2026-12-04 14:04:48
+@@ -445,9 +445,14 @@
+       }
+     }
+   }
+-  const String* token = getString(rDict, DHTGetPeersReplyMessage::TOKEN);
++  // Castnet: the token is only needed to announce to this node later. DHT bootstrap
++  // routers (router.bittorrent.com, dht.transmissionbt.com, dht.libtorrent.org) leave it
++  // out, and requiring it made aria2 drop their replies, so it never joined the DHT.
++  const String* token =
++      downcast<String>(rDict->get(DHTGetPeersReplyMessage::TOKEN));
+   return createGetPeersReplyMessage(remoteNode, std::move(nodes),
+-                                    std::move(peers), token->s(),
++                                    std::move(peers),
++                                    token ? token->s() : std::string(),
+                                     transactionID);
+ }
+ 

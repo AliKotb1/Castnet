@@ -65,6 +65,8 @@ public struct AppSettings: Codable, Equatable {
     public var speedLimitEnabled: Bool = false
     public var speedLimitKBps: Int = 1024
     public var autoRenewLinks: Bool = true
+    /// Magnet links and .torrent files are downloaded as torrents (off: a .torrent is saved as a file).
+    public var openTorrents: Bool = true
     /// Download queues; the first is always the main queue.
     public var queues: [DownloadQueue] = [.main]
     public var duplicateAction: DuplicateAction = .ask
@@ -94,6 +96,7 @@ public struct AppSettings: Codable, Equatable {
         speedLimitEnabled = try c.decodeIfPresent(Bool.self, forKey: .speedLimitEnabled) ?? d.speedLimitEnabled
         speedLimitKBps = try c.decodeIfPresent(Int.self, forKey: .speedLimitKBps) ?? d.speedLimitKBps
         autoRenewLinks = try c.decodeIfPresent(Bool.self, forKey: .autoRenewLinks) ?? d.autoRenewLinks
+        openTorrents = try c.decodeIfPresent(Bool.self, forKey: .openTorrents) ?? d.openTorrents
         duplicateAction = (try? c.decodeIfPresent(DuplicateAction.self, forKey: .duplicateAction)) ?? d.duplicateAction
         monitorClipboard = try c.decodeIfPresent(Bool.self, forKey: .monitorClipboard) ?? d.monitorClipboard
         queues = (try? c.decodeIfPresent([DownloadQueue].self, forKey: .queues)) ?? []
@@ -156,8 +159,17 @@ public final class DownloadItem: ObservableObject, Identifiable {
     /// Waiting in the "Download File Info" dialog.
     @Published public var awaitingConfirmation = false
     @Published public var speedLimitKBps: Int? {
-        didSet { limiter.bytesPerSecond = Double(speedLimitKBps ?? 0) * 1024 }
+        didSet {
+            limiter.bytesPerSecond = Double(speedLimitKBps ?? 0) * 1024
+            DownloadItem.limitChanged?()
+        }
     }
+    /// Called when a download's own speed limit changes (the manager restarts yt-dlp downloads).
+    @MainActor static var limitChanged: (() -> Void)?
+    /// The limit a yt-dlp download was started with (it can't change while yt-dlp runs).
+    var startedLimit: Double?
+    /// A torrent's description (.torrent file or magnet) is in hand.
+    var torrentReady = false
     @Published public var renewAttempts = 0
     /// The queue this download belongs to ("Add to Queue"), if any.
     @Published public var queueId: UUID?
@@ -251,6 +263,7 @@ public final class DownloadItem: ObservableObject, Identifiable {
         pendingRename = r.pendingRename
         lastTry = r.lastTry
         speedLimitKBps = r.speedLimitKBps
+        limiter.bytesPerSecond = Double(r.speedLimitKBps ?? 0) * 1024
         resumable = r.resumable
         queueId = r.queueId ?? (st == .scheduled ? DownloadQueue.mainID : nil)
         whenDone = r.whenDone ?? .nothing
@@ -312,6 +325,9 @@ public final class DownloadManager: ObservableObject {
         settings = AppSettings.load()
         if loadState { load() }
         applySpeedLimit()
+        DownloadItem.limitChanged = { [weak self] in
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.restartForNewLimit() } }
+        }
         ticker = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.tick() }
         }
@@ -322,6 +338,19 @@ public final class DownloadManager: ObservableObject {
 
     private func applySpeedLimit() {
         RateLimiter.global.bytesPerSecond = settings.speedLimitEnabled ? Double(settings.speedLimitKBps) * 1024 : 0
+        restartForNewLimit()
+    }
+
+    /// Castnet's own downloads follow a new limit at once; yt-dlp only reads it when it starts, so a
+    /// running yt-dlp download is restarted with the new limit (it continues from its partial file).
+    private func restartForNewLimit() {
+        for item in items where item.state == .running && item.engine is YTDLPEngine && !item.isLive {
+            var config = settings.engineConfig
+            config.limiter = item.limiter
+            guard config.speedLimit != item.startedLimit else { continue }
+            pause(item)
+            resume(item)
+        }
     }
 
     // MARK: adding
@@ -329,6 +358,7 @@ public final class DownloadManager: ObservableObject {
     /// Adds a download. `confirm` shows the "Download File Info" dialog first (if enabled).
     @discardableResult
     public func add(_ request: DownloadRequest, startNow: Bool = true, confirm: Bool = false, queue: UUID? = nil) -> DownloadItem {
+        let request = torrentAware(request)
         let name = Self.initialFilename(for: request)
         let dir = settings.folder(for: FileCategory.of(filename: name, kind: request.kind))
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -352,12 +382,26 @@ public final class DownloadManager: ObservableObject {
         return item
     }
 
+    /// Magnet links are torrents; so is a .torrent file, unless torrents are turned off in Settings
+    /// (then it's saved as a file, like any other).
+    public func torrentAware(_ r: DownloadRequest) -> DownloadRequest {
+        var r = r
+        if Magnet.isMagnet(r.url) { r.kind = .torrent; return r }
+        let looksLikeTorrent = (r.mime ?? "").lowercased().contains("bittorrent")
+            || (r.filename ?? "").lowercased().hasSuffix(".torrent")
+            || (URL(string: r.url)?.pathExtension.lowercased() == "torrent")
+        if r.kind == .file, r.audioUrl == nil, r.method == nil, looksLikeTorrent, settings.openTorrents { r.kind = .torrent }
+        if r.kind == .torrent, !settings.openTorrents, !Magnet.isMagnet(r.url) { r.kind = .file }
+        return r
+    }
+
     // MARK: duplicates (the Duplicate Link dialog)
 
     /// A download already in the list for the same link.
     public func existingItem(for r: DownloadRequest) -> DownloadItem? {
         items.first { i in
             !i.awaitingConfirmation && i.request.url == r.url && i.request.audioUrl == r.audioUrl && i.request.format == r.format &&
+                i.request.body == r.body &&
                 (i.state != .completed || i.outputPaths.contains { FileManager.default.fileExists(atPath: $0) })
         }
     }
@@ -468,6 +512,16 @@ public final class DownloadManager: ObservableObject {
     }
 
     static func initialFilename(for r: DownloadRequest) -> String {
+        if r.kind == .torrent {
+            if let f = r.filename, !f.isEmpty, !f.lowercased().hasSuffix(".torrent") { return sanitizeFilename(f) }
+            if Magnet.isMagnet(r.url) {
+                let name = Magnet.displayName(r.url) ?? "Torrent \(Magnet.infoHash(r.url)?.prefix(8) ?? "")"
+                return sanitizeFilename(name, fallback: "Torrent")
+            }
+            if let u = URL(string: r.url), u.isFileURL, let t = TorrentFile.read(u) { return sanitizeFilename(t.name, fallback: "Torrent") }
+            let base = ((r.filename ?? URL(string: r.url)?.lastPathComponent ?? "") as NSString).deletingPathExtension
+            return sanitizeFilename((base.removingPercentEncoding ?? base).isEmpty ? "Torrent" : (base.removingPercentEncoding ?? base), fallback: "Torrent")
+        }
         if r.kind == .ytdlp {
             if let f = r.filename, !f.isEmpty { return sanitizeFilename(f) }
             return sanitizeFilename(r.title ?? "video", fallback: "video") + ".\(r.container ?? "mp4")"
@@ -513,6 +567,7 @@ public final class DownloadManager: ObservableObject {
         item.lastTry = Date()
         var config = settings.engineConfig
         config.limiter = item.limiter
+        item.startedLimit = config.speedLimit
         let engine: DownloadEngine
         let base = (item.filename as NSString).deletingPathExtension
         switch item.kind {
@@ -528,6 +583,8 @@ public final class DownloadManager: ObservableObject {
             engine = DASHEngine(request: item.request, config: config, workDir: item.workDir, outputBase: base)
         case .ytdlp:
             engine = YTDLPEngine(request: item.request, config: config, workDir: item.workDir, outputBase: base)
+        case .torrent:
+            engine = TorrentEngine(request: item.request, config: config, workDir: item.workDir)
         }
         item.engine = engine
         engine.events.progress = { [weak item] p in
@@ -565,6 +622,14 @@ public final class DownloadManager: ObservableObject {
 
     /// For plain downloads, prefer the server's Content-Disposition name when the browser didn't supply one.
     private func adoptServerName(_ item: DownloadItem, name: String?, mime: String?) {
+        if item.kind == .torrent {
+            item.torrentReady = true
+            guard let n = name.map({ sanitizeFilename($0, fallback: "Torrent") }), n != item.filename else { return }
+            let reserved = Set(items.filter { $0 !== item && $0.state != .completed }.map { $0.destination.path })
+            item.filename = uniqueURL(in: item.directory, filename: n, reserved: reserved).lastPathComponent
+            scheduleSave()
+            return
+        }
         guard item.kind == .file, item.request.audioUrl == nil else { return }
         var newName: String?
         if let n = name, !n.isEmpty, item.request.filename == nil {
@@ -594,7 +659,7 @@ public final class DownloadManager: ObservableObject {
                 let base = (item.filename as NSString).deletingPathExtension
                 for (i, f) in files.enumerated() {
                     var name: String
-                    if item.kind == .ytdlp {
+                    if item.kind == .ytdlp || item.kind == .torrent {
                         name = f.lastPathComponent
                     } else {
                         let isAudio = f.lastPathComponent.hasPrefix("audio")
@@ -614,7 +679,10 @@ public final class DownloadManager: ObservableObject {
         item.outputPaths = produced
         let page = item.request.pageUrl ?? item.request.referer
         for path in produced { Quarantine.mark(URL(fileURLWithPath: path), source: item.request.url, page: page) }
-        if let size = produced.first.flatMap({ try? FileManager.default.attributesOfItem(atPath: $0)[.size] as? NSNumber }) {
+        if item.kind == .torrent {
+            item.total = item.total ?? item.received   // a torrent can be a whole folder
+            item.received = item.total ?? item.received
+        } else if let size = produced.first.flatMap({ try? FileManager.default.attributesOfItem(atPath: $0)[.size] as? NSNumber }) {
             item.received = size.int64Value
             item.total = size.int64Value
         }
@@ -1059,7 +1127,7 @@ public final class DownloadManager: ObservableObject {
             }
         case "downloadBatch":
             let list = (message["requests"] as? [Any] ?? []).compactMap(Self.decodeRequest)
-                .filter { URL(string: $0.url).map { ["http", "https"].contains($0.scheme?.lowercased() ?? "") } ?? false }
+                .filter { r in Magnet.isMagnet(r.url) || (URL(string: r.url).map { ["http", "https"].contains($0.scheme?.lowercased() ?? "") } ?? false) }
             guard !list.isEmpty else { return ["ok": false, "error": "No downloadable links"] }
             for r in list { add(r) }
             return ["ok": true, "count": list.count]
@@ -1075,8 +1143,8 @@ public final class DownloadManager: ObservableObject {
             guard let req = Self.decodeRequest(message["request"]) else {
                 return ["ok": false, "error": "Malformed download request"]
             }
-            guard let u = URL(string: req.url), ["http", "https"].contains(u.scheme?.lowercased() ?? "") else {
-                return ["ok": false, "error": "Only http(s) URLs can be downloaded"]
+            guard let u = URL(string: req.url), ["http", "https"].contains(u.scheme?.lowercased() ?? "") || Magnet.isMagnet(req.url) else {
+                return ["ok": false, "error": "Only http(s) and magnet links can be downloaded"]
             }
             if req.kind == .ytdlp, settings.ytdlpURL == nil {
                 return ["ok": false, "error": "Video site support is missing. Please reinstall Castnet."]
@@ -1102,6 +1170,7 @@ public final class DownloadManager: ObservableObject {
                         return ["ok": true, "canceledByUser": true]   // cancelled in the Download File Info dialog
                     }
                     if item.received > 0 { break }                     // data is flowing
+                    if item.kind == .torrent, item.torrentReady { break }   // the .torrent file arrived
                     if item.state == .scheduled, !item.awaitingConfirmation { break }   // the person chose Download Later
                     if item.state == .failed || item.state == .canceled || (item.state == .completed && item.received == 0) {
                         let why = item.error ?? "Castnet got no data from this link"
@@ -1110,7 +1179,8 @@ public final class DownloadManager: ObservableObject {
                     }
                     try? await Task.sleep(nanoseconds: 200_000_000)
                 }
-                if item.state == .running, item.received == 0 {
+                // (A torrent whose .torrent file arrived is fine: its files come from peers, later.)
+                if item.state == .running, item.received == 0, !(item.kind == .torrent && item.torrentReady) {
                     remove(item)                                       // stalled: the browser's copy is the safer one
                     return ["ok": false, "keepInBrowser": true, "error": "Castnet got no data from this link in time"]
                 }

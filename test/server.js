@@ -20,7 +20,7 @@ const path = require('path');
 const root = path.resolve(process.argv[2] || '.');
 const port = Number(process.argv[3] || 8765);
 const started = Date.now();
-const stats = { requests: 0, ranges: 0, maxParallel: 0, active: 0 };
+const stats = { requests: 0, ranges: 0, maxParallel: 0, active: 0, sent: {} };   // sent: bytes per download name
 
 const MIME = {
   '.mp4': 'video/mp4', '.m4s': 'video/iso.segment', '.ts': 'video/mp2t', '.m3u8': 'application/vnd.apple.mpegurl',
@@ -60,6 +60,9 @@ function sendFile(req, res, file, { slow = false, expiresAt = 0, attachment = ''
     const done = () => { stats.active--; };
     res.on('close', done);
     const stream = fs.createReadStream(file, { start, end, highWaterMark: 64 * 1024 });
+    const name = attachment || path.basename(file);
+    res.on('close', () => stream.destroy());   // the client hung up: stop reading
+    stream.on('data', (c) => { if (!res.destroyed) stats.sent[name] = (stats.sent[name] || 0) + c.length; });
     if (!slow) return stream.pipe(res);
     // ~2 MB/s per connection
     stream.on('data', (chunk) => {
@@ -106,7 +109,7 @@ http.createServer((req, res) => {
   const url = new URL(req.url, `http://127.0.0.1:${port}`);
   let p = decodeURIComponent(url.pathname);
   if (p === '/__stats') { res.writeHead(200, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify(stats)); }
-  if (p === '/__reset') { Object.assign(stats, { requests: 0, ranges: 0, maxParallel: 0 }); res.writeHead(204); return res.end(); }
+  if (p === '/__reset') { Object.assign(stats, { requests: 0, ranges: 0, maxParallel: 0, sent: {} }); res.writeHead(204); return res.end(); }
   if (p === '/live.m3u8') return livePlaylist(res);
   if (p === '/fresh-link') {
     res.writeHead(200, { 'Content-Type': 'text/plain', 'Cache-Control': 'no-store' });
@@ -136,14 +139,29 @@ http.createServer((req, res) => {
     return res.end(`<!doctype html><html><head><meta charset="utf-8"><title>Takeover test</title></head><body>
 <a id="unknown" href="/aonly.mp4?k=${Date.now()}" download="notes.qqq">notes.qqq</a>
 <a id="tiny" href="/player.json?k=${Date.now()}" download="tiny.json">tiny.json</a>
-<a id="once" href="/once/vonly.webm?t=${Date.now()}" download="once.webm">once.webm</a>
 <a id="blob" download="made-here.txt">made-here.txt</a>
 <a id="pdf" href="/doc.pdf?k=${Date.now()}">Lecture slides (PDF)</a>
 <a id="canvas" href="/r/attach/aonly.mp4?as=week3-notes.pdf&k=${Date.now()}">Download week 3 notes</a>
-<a id="oneuse" href="/r/limited/attach/vonly.webm?n=1&as=Test-2-Review.pdf&k=${Date.now()}">Test 2 review (link works once)</a>
-<a id="twouse" href="/r/limited/attach/aonly.mp4?n=2&as=quiz.pdf&k=${Date.now()}">Quiz (link works twice)</a>
+<a id="oneuse" href="/canvas/vonly.webm?as=Test-2-Review.pdf&k=${Date.now()}">Test 2 review (signed link that works once)</a>
+<a id="big" href="/slow/attach/progressive.mp4?as=big-video.mp4&k=${Date.now()}">A big file</a>
+<a id="newtab" href="/attach/aonly.mp4?as=new-tab.bin&k=${Date.now()}" target="_blank">Opens in a new tab</a>
+<a id="keep" href="/attach/aonly.mp4?as=kept-in-browser.bin&k=${Date.now()}">⌥-click keeps this one in the browser</a>
+<a id="magnet" href="magnet:?xt=urn:btih:5e6a1f0c2b3d4e5f60718293a4b5c6d7e8f90a1b&dn=Test+Magnet+Show&tr=udp%3A%2F%2F127.0.0.1%3A1">A magnet link</a>
+<a id="torrentfile" href="/torrent/linux.iso.torrent?k=${Date.now()}">A .torrent file</a>
+<form id="form" method="post" action="/form-export"><input name="report" value="grades"><input name="term" value="fall 2026"><button id="formsend">Export</button></form>
+<form id="form2" method="post" action="/form-redirect"><input name="file" value="aonly.mp4"><button id="formsend2">Export and redirect</button></form>
 <script>document.getElementById('blob').href = URL.createObjectURL(new Blob(['made by the page'], { type: 'text/plain' }));</script>
 </body></html>`);
+  }
+  // A .torrent file (bencoded; one 1 MB file called linux.iso), sent as a download like trackers do.
+  if (p.startsWith('/torrent/')) {
+    const name = 'linux.iso';
+    const pieces = Buffer.alloc(80, 7);   // 4 × 20-byte piece hashes (nobody seeds it: it only has to parse)
+    const t = Buffer.concat([Buffer.from(`d8:announce19:udp://127.0.0.1:1/a4:infod6:lengthi1048576e4:name${name.length}:${name}` +
+      `12:piece lengthi262144e6:pieces${pieces.length}:`), pieces, Buffer.from('ee')]);
+    res.writeHead(200, { 'Content-Type': 'application/x-bittorrent', 'Content-Length': t.length,
+      'Content-Disposition': `attachment; filename="${path.basename(p)}"` });
+    return res.end(t);
   }
   // A small real PDF (browsers open these in their viewer unless something catches the click).
   if (p === '/doc.pdf') {
@@ -151,6 +169,31 @@ http.createServer((req, res) => {
       '3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n');
     res.writeHead(200, { 'Content-Type': 'application/pdf', 'Content-Length': pdf.length });
     return res.end(pdf);
+  }
+  // A form that answers with a file (like "Export grades as CSV"): only a POST with the right fields works.
+  if (p === '/form-export' || p === '/form-redirect') {
+    if (req.method !== 'POST') { res.writeHead(405); return res.end('POST only'); }
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    return req.on('end', () => {
+      const f = new URLSearchParams(body);
+      stats.formPosts = (stats.formPosts || 0) + 1;
+      if (p === '/form-redirect') {   // POST, then "303 See Other" to the file
+        res.writeHead(303, { Location: `/attach/${f.get('file')}?as=report.bin&k=${Date.now()}` });
+        return res.end();
+      }
+      if (f.get('report') !== 'grades' || f.get('term') !== 'fall 2026') { res.writeHead(400); return res.end('bad form'); }
+      const csv = `student,grade\nali,A\nterm,${f.get('term')}\n`;
+      res.writeHead(200, { 'Content-Type': 'text/csv', 'Content-Disposition': 'attachment; filename="grades.csv"', 'Content-Length': Buffer.byteLength(csv) });
+      return res.end(csv);
+    });
+  }
+  // /canvas/<file>?as=<name>: like a learning site's download link: every visit redirects to storage
+  // with a new signed token that works only once.
+  if (p.startsWith('/canvas/')) {
+    const token = crypto.randomBytes(8).toString('hex');
+    res.writeHead(302, { Location: `/limited/attach/${p.slice('/canvas/'.length)}?n=1&as=${encodeURIComponent(url.searchParams.get('as') || '')}&token=${token}` });
+    return res.end();
   }
   // /r/<path>: a redirect to <path>, like a learning site's download link that hops to signed storage.
   if (p.startsWith('/r/')) {

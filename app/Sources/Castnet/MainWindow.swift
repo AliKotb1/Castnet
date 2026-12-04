@@ -505,7 +505,7 @@ struct AddURLSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Enter New Address to Download").font(.headline)
-            TextField("https://…", text: $form.urlText)
+            TextField("https://…  or  magnet:?…", text: $form.urlText)
                 .textFieldStyle(.roundedBorder)
                 .frame(width: 460)
                 .onSubmit(add)
@@ -515,6 +515,7 @@ struct AddURLSheet: View {
                 Text("HLS stream (.m3u8)").tag("hls")
                 Text("DASH stream (.mpd)").tag("dash")
                 Text("Video page (YouTube, Vimeo, X…)").tag("ytdlp")
+                Text("Torrent (magnet link or .torrent address)").tag("torrent")
             }
             .pickerStyle(.menu)
             .frame(width: 320)
@@ -527,14 +528,19 @@ struct AddURLSheet: View {
         }
         .padding(20)
         .onAppear {
-            if let s = Clipboard.stringIfAllowed(), s.hasPrefix("http") { form.urlText = s }
+            if let s = Clipboard.stringIfAllowed(), s.hasPrefix("http") || Magnet.isMagnet(s) { form.urlText = s }
         }
     }
 
     private func add() {
         let s = form.urlText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if Magnet.isMagnet(s) {
+            manager.submit(DownloadRequest(url: s, kind: .torrent), confirm: true)
+            isPresented = false
+            return
+        }
         guard let u = URL(string: s), ["http", "https"].contains(u.scheme?.lowercased() ?? "") else {
-            form.error = "Enter an http(s) address."
+            form.error = s.lowercased().hasPrefix("magnet:") ? "That magnet link has no torrent hash (xt=urn:btih:…)." : "Enter an http(s) address or a magnet link."
             return
         }
         let k: DownloadKind

@@ -113,7 +113,7 @@ async function loadSettings() {
   $('showOverlay').checked = !!settings.showOverlay;
   $('catchAll').checked = settings.catchAll !== false;
   $('catchPdfLinks').checked = settings.catchPdfLinks !== false;
-  $('adoptBrowserDownloads').checked = settings.adoptBrowserDownloads !== false;
+  $('catchMagnets').checked = settings.catchMagnets !== false;
   $('catchExtensions').value = settings.catchExtensions;
   $('typesField').hidden = $('catchAll').checked;   // the list only matters when "Every file type" is off
   $('minMediaSizeKB').value = settings.minMediaSizeKB;
@@ -170,7 +170,7 @@ async function checkHostAccess() {
     saveSetting('catchAll', e.target.checked);
   });
   $('catchPdfLinks').addEventListener('change', (e) => saveSetting('catchPdfLinks', e.target.checked));
-  $('adoptBrowserDownloads').addEventListener('change', (e) => saveSetting('adoptBrowserDownloads', e.target.checked));
+  $('catchMagnets').addEventListener('change', (e) => saveSetting('catchMagnets', e.target.checked));
   $('minMediaSizeKB').addEventListener('change', (e) => saveSetting('minMediaSizeKB', Math.max(0, Number(e.target.value) || 0)));
 
   setInterval(refresh, 1500);

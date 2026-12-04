@@ -195,59 +195,79 @@ const done = arguments[arguments.length - 1];
 if items:
     check(items[0]['state'] == 'completed', f"download completed: {items[0]['filename']}")
 
-# --- download takeover: a file type that's on no list goes to Castnet, not the browser
-# Opening a link the server marks as a download (Content-Disposition: attachment).
-# Started from a script, so nothing waits for a page that never loads (it becomes a download).
-js(f'window.location.href = "http://127.0.0.1:8765/attach/aonly.mp4?as=notes.qqq&k={time.time()}"; return true')
-taken = None
-for _ in range(40):
-    time.sleep(0.5)
-    # Firefox may correct the extension to match the file's type (notes.qqq → notes.mp4).
-    taken = next((i for i in (host({'type': 'list'}) or {}).get('items', []) if i['filename'].startswith('notes.')), None)
-    if taken and taken['state'] == 'completed': break
-check(bool(taken) and taken['state'] == 'completed', f"a download of an unlisted file type went to Castnet ({taken and taken['state']})")
-time.sleep(2)
-check(not any(f.startswith('notes.') for f in os.listdir(zen_downloads)), 'the browser kept no second copy')
-
-# --- links that work once or twice, like Canvas: the full file must end up in Castnet, never an empty one
-for prefix, n, src in [('Test-2-Review', 1, 'vonly.webm'), ('quiz', 2, 'aonly.mp4')]:
-    js(f'window.location.href = "http://127.0.0.1:8765/r/limited/attach/{src}?n={n}&as={prefix}.pdf&k={time.time()}"; return true')
-    got = None
-    for _ in range(60):
-        time.sleep(0.5)
-        got = next((i for i in (host({'type': 'list'}) or {}).get('items', []) if i['filename'].startswith(prefix + '.')), None)
-        if got and got['state'] == 'completed': break
-    full = os.path.getsize(os.path.join(scratch, 'media', src))
-    size = os.path.getsize(got['outputs'][0]) if got and got.get('outputs') else 0
-    check(bool(got) and got['state'] == 'completed' and size == full,
-          f"a link that works {n}x: the full file ended up in Castnet ({got and got['state']}, {size} of {full} bytes)")
-    m.cmd('WebDriver:Navigate', {'url': 'http://127.0.0.1:8765/takeover.html'})
-    time.sleep(1)
-items_now = (host({'type': 'list'}) or {}).get('items', [])
-empty = [i['filename'] for i in items_now if i['state'] == 'completed' and not (i.get('outputs') and os.path.getsize(i['outputs'][0]) > 0)]
-check(not empty, f"no download in Castnet is an empty file ({', '.join(empty) or 'none'})")
-check(not os.listdir(zen_downloads), 'nothing was left in the browser\'s download folder')
-
-# --- a click on a PDF link goes to Castnet instead of opening in the browser's viewer
+# --- download takeover: every download goes to Castnet, stopped at its headers so Zen never starts it
+import urllib.request
 m.cmd('WebDriver:Navigate', {'url': 'http://127.0.0.1:8765/takeover.html'})
 time.sleep(1.5)
-pr = js('const r = document.getElementById("pdf").getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]')
-click(int(pr[0]), int(pr[1]))
-pdf = None
-for _ in range(30):
+urllib.request.urlopen('http://127.0.0.1:8765/__reset').read()
+handles_before = m.cmd('WebDriver:GetWindowHandles')
+main_handle = m.cmd('WebDriver:GetWindowHandle').get('value')
+
+def click_el(el_id, alt=False):
+    r = js(f'const r = document.getElementById("{el_id}").getClientRects()[0]; return [r.x + Math.min(r.width / 2, 20), r.y + r.height / 2]')
+    px, py = int(r[0]), int(r[1])
+    acts = [{'type': 'pointer', 'id': 'mouse', 'parameters': {'pointerType': 'mouse'},
+             'actions': [{'type': 'pause', 'duration': 0}, {'type': 'pointerMove', 'x': px, 'y': py, 'duration': 50},
+                         {'type': 'pointerDown', 'button': 0}, {'type': 'pointerUp', 'button': 0}]}]
+    if alt:
+        acts.append({'type': 'key', 'id': 'kbd', 'actions': [{'type': 'keyDown', 'value': ''}, {'type': 'pause', 'duration': 50},
+                     {'type': 'pause', 'duration': 0}, {'type': 'pause', 'duration': 0}, {'type': 'keyUp', 'value': ''}]})
+    m.cmd('WebDriver:PerformActions', {'actions': acts})
+    m.cmd('WebDriver:ReleaseActions')
+
+for el in ['unknown', 'tiny', 'blob', 'pdf', 'canvas', 'oneuse', 'big', 'newtab', 'formsend', 'formsend2']:
+    m.cmd('WebDriver:SwitchToWindow', {'handle': main_handle})
+    if js('return location.pathname') != '/takeover.html':
+        check(False, f"the page navigated away before #{el}: {js('return location.href')}")
+        break
+    click_el(el)
+    time.sleep(1.5)
+m.cmd('WebDriver:SwitchToWindow', {'handle': main_handle})
+handles_before_keep = m.cmd('WebDriver:GetWindowHandles')
+check(len(handles_before_keep) == len(handles_before), f"the new-tab link left no tab behind ({len(handles_before_keep) - len(handles_before)} extra)")
+click_el('keep', alt=True)
+time.sleep(2)
+check(js('return location.pathname') == '/takeover.html', f"the page stayed put after every click ({js('return location.href')})")
+
+TAKEN = ['notes.qqq', 'tiny.json', 'doc.pdf', 'week3-notes.pdf', 'Test-2-Review.pdf', 'big-video.mp4', 'new-tab.bin', 'grades.csv', 'report.bin']
+for _ in range(120):
+    items = (host({'type': 'list'}) or {}).get('items', [])
+    if all(any(i['filename'] == n and i['state'] == 'completed' for i in items) for n in TAKEN): break
     time.sleep(0.5)
-    pdf = next((i for i in (host({'type': 'list'}) or {}).get('items', []) if i['filename'] == 'doc.pdf'), None)
-    if pdf and pdf['state'] == 'completed': break
-check(bool(pdf) and pdf['state'] == 'completed', f"a click on a PDF link went to Castnet ({pdf and pdf['state']})")
-check(js('return location.pathname') == '/takeover.html', 'the page stayed put (no PDF viewer)')
-if not (taken and taken['state'] == 'completed'):
-    m.cmd('Marionette:SetContext', {'value': 'chrome'})
-    popup = m.cmd('WebDriver:ExecuteScript', {'script': 'return WebExtensionPolicy.getByID("castnet@castnet.app").getURL("popup/popup.html")', 'args': []}).get('value')
-    m.cmd('Marionette:SetContext', {'value': 'content'})
-    m.cmd('WebDriver:Navigate', {'url': popup})
-    time.sleep(1)
-    diag = m.cmd('WebDriver:ExecuteAsyncScript', {'script': 'const d = arguments[arguments.length-1]; browser.downloads.search({}).then((l) => d(l.map((x) => ({url: x.url, file: x.filename, state: x.state, error: x.error, by: x.byExtensionId}))), (e) => d(String(e)));', 'args': []}).get('value')
-    print('     browser downloads:', json.dumps(diag)[:1500])
+def sha(f): return hashlib.sha256(open(f, 'rb').read()).hexdigest()
+def item(n): return next((i for i in items if i['filename'] == n), None)
+def same(n, src):
+    it = item(n)
+    return bool(it) and it['state'] == 'completed' and bool(it.get('outputs')) and sha(it['outputs'][0]) == sha(os.path.join(scratch, 'media', src))
+for n, src, label in [('notes.qqq', 'aonly.mp4', 'a file type that was on no list'), ('week3-notes.pdf', 'aonly.mp4', 'a download that redirects to storage'),
+                      ('Test-2-Review.pdf', 'vonly.webm', 'a learning-site link whose signed token works once'),
+                      ('big-video.mp4', 'progressive.mp4', 'a big file'), ('new-tab.bin', 'aonly.mp4', 'a link that opens in a new tab'),
+                      ('report.bin', 'aonly.mp4', 'a form that redirects to the file')]:
+    check(same(n, src), f"{label} went to Castnet, exact file ({(item(n) or {}).get('state', 'missing')})")
+for n in ['tiny.json', 'doc.pdf']:
+    check(bool(item(n)) and item(n)['state'] == 'completed', f"{n} went to Castnet ({(item(n) or {}).get('state', 'missing')})")
+g = item('grades.csv')
+check(bool(g) and g['state'] == 'completed' and 'term,fall 2026' in open(g['outputs'][0]).read(),
+      f"a form download (POST) went to Castnet with the form's data ({(g or {}).get('state', 'missing')})")
+check(not item('made-here.txt') and not item('kept-in-browser.bin'), 'the file the page made and the ⌥-click stayed out of Castnet')
+empty = [i['filename'] for i in items if i['state'] == 'completed' and not (i.get('outputs') and os.path.getsize(i['outputs'][0]) > 0)]
+check(not empty, f"no download in Castnet is an empty file ({', '.join(empty) or 'none'})")
+st = json.loads(urllib.request.urlopen('http://127.0.0.1:8765/__stats').read())
+big = os.path.getsize(os.path.join(scratch, 'media', 'progressive.mp4'))
+check(st['sent'].get('big-video.mp4', 0) < big * 1.1, f"the big file was sent about once: {st['sent'].get('big-video.mp4', 0) / big:.2f}x its size")
+time.sleep(1.5)
+saved = sorted(f for f in os.listdir(zen_downloads) if not f.startswith('.'))
+check(len(saved) == 2 and saved[0].startswith('kept-in-browser.') and saved[1] == 'made-here.txt', f"the browser saved only the page-made file and the ⌥-click ({', '.join(saved) or 'nothing'})")
+if len(saved) != 2: print('     server sent:', json.dumps(st['sent']))
+handles_after = m.cmd('WebDriver:GetWindowHandles')
+check(len(handles_after) == len(handles_before), f"no empty tab left behind ({len(handles_before)} tabs before, {len(handles_after)} after)")
+m.cmd('Marionette:SetContext', {'value': 'chrome'})
+popup = m.cmd('WebDriver:ExecuteScript', {'script': 'return WebExtensionPolicy.getByID("castnet@castnet.app").getURL("popup/popup.html")', 'args': []}).get('value')
+m.cmd('Marionette:SetContext', {'value': 'content'})
+m.cmd('WebDriver:Navigate', {'url': popup})
+time.sleep(1)
+dl = m.cmd('WebDriver:ExecuteAsyncScript', {'script': 'const d = arguments[arguments.length-1]; browser.downloads.search({}).then((l) => d(l.map((x) => x.filename.split("/").pop())), (e) => d([String(e)]));', 'args': []}).get('value') or []
+check(not any(any(f.endswith(n) for n in TAKEN) for f in dl), f"the browser's download list has none of Castnet's ({', '.join(dl) or 'empty'})")
 
 m.cmd('WebDriver:DeleteSession')
 proc.terminate()

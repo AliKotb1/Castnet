@@ -227,7 +227,7 @@ public final class HLSEngine: AsyncEngine {
 
     public override func run() async throws -> [URL] {
         guard let masterURL = URL(string: request.url) else { throw CastnetError.invalid("Bad URL") }
-        let fetcher = SegmentFetcher(ctx: ctx, concurrency: config.segmentConcurrency)
+        let fetcher = SegmentFetcher(ctx: ctx, concurrency: config.segmentConcurrency, limiter: config.limiter)
         report(0, nil, "Reading playlist…")
 
         let (data, resp): (Data, HTTPURLResponse)

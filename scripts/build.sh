@@ -22,6 +22,7 @@ SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 for t in yt-dlp yt-dlp.version ffmpeg ffprobe qjs; do
   [ -e "$VENDOR/bin/$t" ] || { echo "missing vendor/bin/$t: run scripts/fetch-vendor.sh first" >&2; exit 1; }
 done
+[ -x "$VENDOR/bin/aria2c" ] || { echo "missing vendor/bin/aria2c (torrents): run scripts/build-aria2.sh first" >&2; exit 1; }
 
 echo "==> Building Swift package (release, universal)"
 swift build -c release --arch arm64 --arch x86_64 --package-path "$APP_SRC" 2>&1 \
@@ -48,7 +49,7 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Helpers" "$APP/Contents/Resources/Licenses"
 cp "$BIN/Castnet" "$BIN/castnet-host" "$BIN/castnet-cli" "$APP/Contents/MacOS/"
 # Bundled tools (code lives in Contents/Helpers so it is signed and notarized with the app).
-install -m 755 "$VENDOR/bin/yt-dlp" "$VENDOR/bin/ffmpeg" "$VENDOR/bin/ffprobe" "$VENDOR/bin/qjs" "$APP/Contents/Helpers/"
+install -m 755 "$VENDOR/bin/yt-dlp" "$VENDOR/bin/ffmpeg" "$VENDOR/bin/ffprobe" "$VENDOR/bin/qjs" "$VENDOR/bin/aria2c" "$APP/Contents/Helpers/"
 # Version notes live in Resources (Helpers may only contain signed code).
 cp "$VENDOR/bin/yt-dlp.version" "$APP/Contents/Resources/"
 "$VENDOR/bin/ffmpeg" -hide_banner -version | sed -n 's/^ffmpeg version \([^ ]*\).*/\1/p' > "$APP/Contents/Resources/ffmpeg.version"
@@ -82,7 +83,31 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSHighResolutionCapable</key><true/>
   <key>NSSupportsAutomaticTermination</key><false/>
   <key>NSAppleEventsUsageDescription</key><string>Castnet can shut down your Mac when the downloads you scheduled are finished. It asks System Events to do that.</string>
-  <key>NSHumanReadableCopyright</key><string>Castnet $VERSION. Includes yt-dlp (Unlicense), FFmpeg (LGPL 2.1) and QuickJS (MIT); see Contents/Resources/Licenses.</string>
+  <key>NSHumanReadableCopyright</key><string>Castnet $VERSION. Includes yt-dlp (Unlicense), FFmpeg (LGPL 2.1), QuickJS (MIT) and aria2 (GPL 2.0 or later); see Contents/Resources/Licenses.</string>
+  <!-- Magnet links from any app, and .torrent files opened in Finder -->
+  <key>CFBundleURLTypes</key>
+  <array><dict>
+    <key>CFBundleURLName</key><string>BitTorrent magnet link</string>
+    <key>CFBundleURLSchemes</key><array><string>magnet</string></array>
+    <key>CFBundleTypeRole</key><string>Viewer</string>
+  </dict></array>
+  <key>CFBundleDocumentTypes</key>
+  <array><dict>
+    <key>CFBundleTypeName</key><string>BitTorrent file</string>
+    <key>CFBundleTypeRole</key><string>Viewer</string>
+    <key>LSHandlerRank</key><string>Alternate</string>
+    <key>LSItemContentTypes</key><array><string>org.bittorrent.torrent</string></array>
+  </dict></array>
+  <key>UTImportedTypeDeclarations</key>
+  <array><dict>
+    <key>UTTypeIdentifier</key><string>org.bittorrent.torrent</string>
+    <key>UTTypeDescription</key><string>BitTorrent file</string>
+    <key>UTTypeConformsTo</key><array><string>public.data</string></array>
+    <key>UTTypeTagSpecification</key><dict>
+      <key>public.filename-extension</key><array><string>torrent</string></array>
+      <key>public.mime-type</key><array><string>application/x-bittorrent</string></array>
+    </dict>
+  </dict></array>
   <key>CastnetUpdateURL</key><string>$UPDATE_URL</string>
   <key>CastnetChromeExtensionIDs</key><string>${CHROME_EXTENSION_IDS:-}</string>
   <key>CastnetFirefoxAddonSigned</key><$XPI_SIGNED/>
@@ -116,7 +141,7 @@ else
   SIGN=(codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY")
 fi
 "${SIGN[@]}" --entitlements "$ENT" "$APP/Contents/Helpers/yt-dlp"
-for f in ffmpeg ffprobe qjs; do "${SIGN[@]}" "$APP/Contents/Helpers/$f"; done
+for f in ffmpeg ffprobe qjs aria2c; do "${SIGN[@]}" "$APP/Contents/Helpers/$f"; done
 "${SIGN[@]}" "$APP/Contents/MacOS/castnet-host" "$APP/Contents/MacOS/castnet-cli"
 "$ROOT/scripts/build-safari.sh" "$APP/Contents/PlugIns" "$VERSION" "$BUILD_NUMBER" "$SIGN_IDENTITY" | tail -1
 "${SIGN[@]}" --entitlements "$APPENT" "$APP"

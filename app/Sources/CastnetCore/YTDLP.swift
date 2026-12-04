@@ -158,6 +158,7 @@ public final class YTDLPEngine: AsyncEngine {
             "--print", "after_move:[castnet-file] %(filepath)s",
         ]
         args += Self.isolationArgs(config: config)
+        if let rate = config.speedLimit { args += ["--limit-rate", String(max(1024, Int(rate)))] }
         if useCookies { args += ["--cookies", cookieFile.path] }
         if let ua = request.userAgent { args += ["--user-agent", ua] }
 

@@ -2,6 +2,8 @@ import Foundation
 
 public enum DownloadKind: String, Codable, CaseIterable {
     case file, hls, dash, ytdlp
+    /// BitTorrent: a magnet link, or a .torrent file on the web or the disk.
+    case torrent
 
     public init(from decoder: Decoder) throws {
         let raw = try decoder.singleValueContainer().decode(String.self)
@@ -10,7 +12,9 @@ public enum DownloadKind: String, Codable, CaseIterable {
 
     /// Guess from a URL when the caller didn't say.
     public static func guess(for url: URL) -> DownloadKind {
+        if url.scheme?.lowercased() == "magnet" { return .torrent }
         switch url.pathExtension.lowercased() {
+        case "torrent": return .torrent
         case "m3u8", "m3u": return .hls
         case "mpd": return .dash
         default: return .file
@@ -81,6 +85,9 @@ public struct DownloadRequest: Codable {
     public var refreshed: Bool?
     /// The type the browser saw for a download it handed over (used to check the link).
     public var mime: String?
+    /// A form download: "POST", and the form data (base64) to send again. nil = GET.
+    public var method: String?
+    public var body: String?
 
     public init(url: String, kind: DownloadKind, filename: String? = nil, title: String? = nil, pageUrl: String? = nil,
                 referer: String? = nil, userAgent: String? = nil, headers: [String: String]? = nil,
@@ -103,6 +110,11 @@ public struct EngineConfig {
 
     /// Optional per-download speed limit (the global one always applies too).
     public var limiter: RateLimiter?
+
+    /// The speed a download may use right now, in bytes per second (nil = unlimited).
+    public var speedLimit: Double? {
+        [RateLimiter.global.bytesPerSecond, limiter?.bytesPerSecond ?? 0].filter { $0 > 0 }.min()
+    }
 
     public init(connections: Int = 8, segmentConcurrency: Int = 6, ffmpeg: URL? = nil, ytdlp: URL? = nil) {
         self.connections = max(1, min(32, connections))

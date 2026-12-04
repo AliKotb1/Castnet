@@ -144,6 +144,7 @@ extension FileCategory {
     /// The copied text, if it's exactly one link to a file worth catching.
     public static func downloadLink(fromClipboard text: String) -> URL? {
         let s = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if Magnet.isMagnet(s) { return URL(string: s) }
         guard !s.isEmpty, s.count < 4096, !s.contains(where: \.isWhitespace), let u = URL(string: s), isDownloadLink(u) else { return nil }
         return u
     }

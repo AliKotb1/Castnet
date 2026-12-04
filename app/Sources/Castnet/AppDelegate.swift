@@ -71,6 +71,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private let headless = ProcessInfo.processInfo.environment["CASTNET_HEADLESS"] != nil
     private var testMode: Bool { Paths.testHome != nil }
 
+    /// Magnet links (from any app) and .torrent files opened in Finder.
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls {
+            if url.scheme?.lowercased() == "magnet", Magnet.isMagnet(url.absoluteString) {
+                manager.submit(DownloadRequest(url: url.absoluteString, kind: .torrent), confirm: true)
+            } else if url.isFileURL, url.pathExtension.lowercased() == "torrent" {
+                // Keep a copy: the original may be in Downloads and deleted before the torrent starts.
+                let keep = Paths.support.appendingPathComponent("Torrents/\(UUID().uuidString).torrent")
+                try? FileManager.default.createDirectory(at: keep.deletingLastPathComponent(), withIntermediateDirectories: true)
+                let src = (try? FileManager.default.copyItem(at: url, to: keep)) != nil ? keep : url
+                var r = DownloadRequest(url: src.absoluteString, kind: .torrent)
+                r.filename = TorrentFile.read(src)?.name
+                manager.submit(r, confirm: true)
+            }
+        }
+        if !headless { showMainWindow() }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         if headless { NSApp.setActivationPolicy(.prohibited) }
         // Only one Castnet at a time (e.g. a copy in Downloads and one in Applications).
@@ -180,6 +198,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         runMaintenance()
         maintenanceTimer = Timer.scheduledTimer(withTimeInterval: 6 * 3600, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.runMaintenance() }
+        }
+        // A browser installed (or moved) while Castnet runs gets the bridge the moment it starts,
+        // so its extension finds Castnet without restarting the app.
+        let browserIDs = Set(BrowserSetup.known.flatMap(\.bundleIDs))
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            if let id = app?.bundleIdentifier, browserIDs.contains(id) { BrowserSetup.registerNativeHost() }
         }
     }
 
@@ -318,6 +343,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     @objc func showSetup() {
         guard !headless else { return }
+        BrowserSetup.registerNativeHost()
         if setupWindow == nil {
             let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 520), styleMask: [.titled, .closable], backing: .buffered, defer: false)
             w.title = "Set Up Castnet"

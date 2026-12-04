@@ -3,6 +3,7 @@
 #   vendor/bin/yt-dlp        official standalone yt-dlp_macos (universal), checksum-verified
 #   vendor/bin/ffmpeg|ffprobe  minimal LGPL build (stream copy only), universal, static
 #   vendor/bin/qjs           QuickJS JavaScript engine (YouTube challenges), universal
+#   vendor/bin/aria2c        aria2, the torrent engine (scripts/build-aria2.sh), universal
 #   vendor/licenses/         license texts shipped in the app
 #   vendor/src/              FFmpeg's source tarball (attached to every release)
 # Needs only Xcode Command Line Tools. Run once per release (or to bump versions).
@@ -50,6 +51,8 @@ mkdir -p "$OUT/src" && cp ffmpeg.tar.xz "$OUT/src/ffmpeg-$FFMPEG_VERSION.tar.xz"
 install -m 755 "$WORK/ffmpeg-out/ffmpeg" "$WORK/ffmpeg-out/ffprobe" "$OUT/bin/"
 cp "$WORK/ffmpeg-out/LICENSE-ffmpeg.txt" "$OUT/licenses/ffmpeg-LGPL-2.1.txt"
 cp "$WORK/ffmpeg-out/ffmpeg-buildconf.txt" "$OUT/licenses/ffmpeg-build-configuration.txt"
+
+WORK="$WORK" "$ROOT/scripts/build-aria2.sh"
 
 echo "==> vendor ready"
 ls -la "$OUT/bin"

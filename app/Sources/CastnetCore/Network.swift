@@ -27,6 +27,16 @@ public final class RateLimiter {
         tokens -= Double(n)
         return tokens >= 0 ? 0 : min(5, -tokens / rate)
     }
+
+    /// How long to wait before asking for more data (0 when under the limit or unlimited).
+    public func pending() -> TimeInterval {
+        lock.lock(); defer { lock.unlock() }
+        guard rate > 0 else { return 0 }
+        let now = Date()
+        tokens = min(rate * 0.5, tokens + now.timeIntervalSince(last) * rate)
+        last = now
+        return tokens >= 0 ? 0 : min(30, -tokens / rate)
+    }
 }
 
 /// Watches connectivity so downloads can wait out network drops instead of failing.

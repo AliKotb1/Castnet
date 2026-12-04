@@ -2,7 +2,7 @@
 // video/audio resource, a streaming manifest, or noise (segments, ads, images).
 // Pure functions only, so the same file runs in the service worker and in Node tests.
 
-export const KIND = { FILE: 'file', HLS: 'hls', DASH: 'dash' };
+export const KIND = { FILE: 'file', HLS: 'hls', DASH: 'dash', TORRENT: 'torrent' };
 
 // MIME type -> [kind, default extension]. Segment MIME types map to null (ignored).
 const MIME_TABLE = {

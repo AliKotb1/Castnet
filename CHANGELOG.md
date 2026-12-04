@@ -2,6 +2,28 @@
 
 All notable changes to Castnet. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+- **Downloads go straight to Castnet; the browser never downloads them**, like IDM and FDM. Firefox, Zen and other Firefox-family browsers stop the download as soon as its headers arrive, before it starts. Chrome-family browsers cancel it the moment it's created, and their download bubble stays hidden while Castnet takes over. Before, the browser kept downloading while Castnet checked the link, so the file was fetched twice, and files Castnet couldn't fetch were finished by the browser and then moved into Castnet.
+- Castnet asks for the address you clicked rather than where it redirected, so sites that issue a new signed link for each visit (Canvas, cloud storage) hand Castnet a fresh one.
+
+### Added
+- **Torrents and magnet links.** Click a magnet link or a .torrent download in Chrome, Firefox or Zen, paste a magnet link into *Add URL* (or copy one), or open a .torrent file in Finder: Castnet downloads the torrent's files itself, shows peers and progress like any other download, pauses and resumes, and stops sharing when the files are complete. *Settings → Torrents* turns it off (a .torrent is then saved as a file) and can make Castnet the Mac's app for magnet links and .torrent files. The extension's panel has a matching switch, and ⌥ Option-click leaves a magnet link to the page. Castnet carries [aria2](https://aria2.github.io) 1.37.0 for this, built by `scripts/build-aria2.sh`, with a one-line fix so magnet links without a tracker find peers (aria2 rejected the public DHT bootstrap servers' replies). Tested with a local seeder (`test/torrent-lab.py`) and real torrents.
+- **Form downloads** (*Export as CSV*, report buttons) go to Castnet too: it sends the form again with the same data (once, on one connection).
+- Downloads from a Firefox or Zen container use that container's cookies.
+- A link that opens a new tab only to download leaves no empty tab behind.
+
+### Fixed
+- **The speed limiter really limits.** A plain download could run at full speed with the limiter on, especially on one connection: Castnet paused the connection, but macOS kept receiving data while it was paused. Now each connection asks the server for only as much as the limit allows (a quarter second's worth at a time). Turning the limit on, off or changing it applies at once, also to downloads already running.
+- The speed limiter now also covers HLS and DASH streams, video-site downloads (yt-dlp is restarted with the new limit and continues from its partial file) and torrents. Before, it only applied to plain files.
+- A download's own speed limit is kept when Castnet restarts.
+- ⌥ Option-click keeps a download in Firefox-family browsers on the Mac (they send no click event for it).
+- Zen and Firefox no longer change the extension of a file named by the page (`download="notes.qqq"`).
+
+### Removed
+- "Also take files the browser had to download itself" (the browser no longer downloads files Castnet takes).
+
 ## [1.5.5] - 2026-11-20
 
 ### Added

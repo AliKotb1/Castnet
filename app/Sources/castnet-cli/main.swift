@@ -74,6 +74,10 @@ while !args.isEmpty {
 let replayed: DownloadRequest? = requestFile.flatMap { try? JSONDecoder().decode(DownloadRequest.self, from: Data(contentsOf: URL(fileURLWithPath: $0))) }
 if requestFile != nil && replayed == nil { FileHandle.standardError.write(Data("bad --request file\n".utf8)); exit(2) }
 if let r = replayed { urlString = r.url; name = name ?? r.filename }
+// A .torrent file on the disk.
+if let s = urlString, s.hasPrefix("/") || s.hasPrefix("~"), FileManager.default.fileExists(atPath: (s as NSString).expandingTildeInPath) {
+    urlString = URL(fileURLWithPath: (s as NSString).expandingTildeInPath).absoluteString
+}
 guard let urlString, let url = URL(string: urlString) else { usage() }
 let cookies = cookiePairs.compactMap { pair -> CookieInfo? in
     guard let eq = pair.firstIndex(of: "="), let host = url.host else { return nil }
@@ -130,6 +134,8 @@ case .dash:
     engine = DASHEngine(request: request, config: config, workDir: workDir, outputBase: (fileName as NSString).deletingPathExtension)
 case .ytdlp:
     engine = YTDLPEngine(request: request, config: config, workDir: workDir, outputBase: (fileName as NSString).deletingPathExtension)
+case .torrent:
+    engine = TorrentEngine(request: request, config: config, workDir: workDir)
 }
 
 if let l = limitKBps { RateLimiter.global.bytesPerSecond = l * 1024 }
@@ -149,7 +155,7 @@ engine.events.completed = { result in
         for (i, f) in files.enumerated() {
             let finalName: String
             if request.kind == .file && request.audioUrl == nil { finalName = fileName }
-            else if request.kind == .ytdlp { finalName = f.lastPathComponent }
+            else if request.kind == .ytdlp || request.kind == .torrent { finalName = f.lastPathComponent }
             else {
                 let base = (fileName as NSString).deletingPathExtension
                 finalName = files.count > 1 ? "\(base) (\(i == 0 ? "video" : "audio")).\(f.pathExtension)" : "\(base).\(f.pathExtension)"

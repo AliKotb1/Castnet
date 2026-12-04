@@ -122,9 +122,26 @@
     } catch { return false; }
   };
 
+  // ⌥ Option-click keeps a download in the browser. Told on mousedown: it must arrive before the
+  // download's answer does, and Firefox-family browsers on the Mac send no click event for it.
+  window.addEventListener('mousedown', (e) => {
+    if (e.altKey && e.button === 0 && e.target?.closest?.('a[href]')) send({ type: 'bypass' });
+  }, true);
+
   document.addEventListener('click', (e) => {
     const a = e.target?.closest?.('a[href]');
     if (!a) return;
+    // Magnet links: Castnet downloads the torrent. ⌥ Option-click (or ⌘/Ctrl/Shift) leaves it to the page.
+    if (e.button === 0 && !e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && /^magnet:\?/i.test(a.getAttribute('href') || '') &&
+        clickSettings?.settings?.catchDownloads && clickSettings.settings.catchMagnets !== false && !clickSettings.disabled) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      const href = a.href;
+      send({ type: 'magnet', url: href }).then((r) => {
+        if (!r?.ok) location.href = href;   // Castnet isn't running: the Mac's torrent app gets it
+      }).catch(() => { location.href = href; });
+      return;
+    }
     if (e.altKey) send({ type: 'bypass' });
     const name = a.getAttribute('download');
     if (name) send({ type: 'linkName', url: a.href, name });

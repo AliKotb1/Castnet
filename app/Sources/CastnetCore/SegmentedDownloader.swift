@@ -42,7 +42,10 @@ public struct HTTPResumeState: Codable {
 ///    (one shared session would multiplex them over a single HTTP/2 connection).
 /// 4. Connections write straight into a sparse, pre-sized `.part` file at their own offset.
 ///    Pausing keeps the segment table, so resuming fetches only missing bytes.
-/// 5. Network drops never fail a download: it waits for connectivity and continues. When
+/// 5. With a speed limit, each connection asks for a slice of its segment at a time (about one
+///    quarter second's worth) and asks for the next slice only when the limit allows. Pausing a connection
+///    can't do this: URLSession keeps receiving while a task is suspended.
+/// 6. Network drops never fail a download: it waits for connectivity and continues. When
 ///    the server keeps refusing the address (401/403/404/410) with no data flowing, the link
 ///    has expired: the download stops with `CastnetError.linkExpired`, keeping every byte,
 ///    so it can continue with a fresh link.
@@ -58,6 +61,11 @@ public final class SegmentedDownloader: NSObject, DownloadEngine, URLSessionData
     private var conns: [ObjectIdentifier: Conn] = [:]
     private var sessions: [ObjectIdentifier: URLSession] = [:]
     private var retryPending: Set<Int> = []
+    /// Segments waiting for the speed limit before their next slice.
+    private var slicePending: Set<Int> = []
+    /// While limited, a segment's session is kept between slices (keep-alive: one TCP connection).
+    private var sliceSessions: [Int: URLSession] = [:]
+    private var pausedTasks: Set<ObjectIdentifier> = []
     private var segStatus: [Int: String] = [:]
     private var file: FileHandle?
     private var stopped = false
@@ -81,6 +89,26 @@ public final class SegmentedDownloader: NSObject, DownloadEngine, URLSessionData
         var generation: Int
         var validated = false
         var httpError: Int?
+        /// Last byte this request asked for when it's a speed-limited slice.
+        var sliceEnd: Int64?
+        /// Stopped on purpose to continue in slices (the limit was turned on).
+        var rotate = false
+    }
+
+    /// The speed this download may use, in bytes per second (0 = unlimited).
+    private var limitRate: Double {
+        [RateLimiter.global.bytesPerSecond, config.limiter?.bytesPerSecond ?? 0].filter { $0 > 0 }.min() ?? 0
+    }
+
+    private var limitWait: TimeInterval {
+        max(RateLimiter.global.pending(), config.limiter?.pending() ?? 0)
+    }
+
+    /// Connections worth opening: under a limit, about one per MB/s is plenty.
+    private var connectionTarget: Int {
+        let rate = limitRate
+        guard rate > 0 else { return maxConns }
+        return max(1, min(maxConns, Int(rate / 1_048_576)))
     }
 
     public init(url: URL, ctx: RequestContext, config: EngineConfig, partURL: URL, resume: HTTPResumeState? = nil) {
@@ -90,7 +118,8 @@ public final class SegmentedDownloader: NSObject, DownloadEngine, URLSessionData
         self.partURL = partURL
         self.state = resume ?? HTTPResumeState()
         self.snapshot = self.state
-        self.maxConns = max(1, min(32, config.connections))
+        // A form download is sent once: one connection (more would send the form again for each).
+        self.maxConns = ctx.isForm ? 1 : max(1, min(32, config.connections))
         queue = OperationQueue()
         queue.maxConcurrentOperationCount = 1
         queue.name = "castnet.http.\(partURL.lastPathComponent)"
@@ -144,9 +173,13 @@ public final class SegmentedDownloader: NSObject, DownloadEngine, URLSessionData
 
     private func dropAllSessions() {
         for s in sessions.values { s.invalidateAndCancel() }
+        for s in sliceSessions.values { s.invalidateAndCancel() }
         sessions.removeAll()
+        sliceSessions.removeAll()
         conns.removeAll()
         retryPending.removeAll()
+        slicePending.removeAll()
+        pausedTasks.removeAll()
         generation += 1
     }
 
@@ -180,10 +213,19 @@ public final class SegmentedDownloader: NSObject, DownloadEngine, URLSessionData
         guard !stopped, !finished else { return }
         let seg = state.segments[i]
         var range: String?
+        var sliceEnd: Int64?
+        let rate = limitRate
         if probe {
             range = "bytes=0-"
         } else if state.acceptsRanges {
-            range = seg.end == .max ? "bytes=\(seg.pos)-" : "bytes=\(seg.pos)-\(seg.end)"
+            if rate > 0, seg.end != .max {
+                // A quarter second's worth per request: smooth speed, few requests (one connection, kept alive).
+                let size = Int64(min(8_388_608, max(65_536, rate / 4 / Double(connectionTarget))))
+                sliceEnd = min(seg.end, seg.pos + size - 1)
+                range = "bytes=\(seg.pos)-\(sliceEnd!)"
+            } else {
+                range = seg.end == .max ? "bytes=\(seg.pos)-" : "bytes=\(seg.pos)-\(seg.end)"
+            }
         }
         var extra = ["Accept-Encoding": "identity"]
         if !probe, state.acceptsRanges {
@@ -191,25 +233,69 @@ public final class SegmentedDownloader: NSObject, DownloadEngine, URLSessionData
             else if let lm = state.lastModified { extra["If-Range"] = lm }
         }
         // One session per connection = one TCP connection per segment.
-        let cfg = RequestContext.sessionConfiguration(maxConnectionsPerHost: 2)
-        let session = URLSession(configuration: cfg, delegate: self, delegateQueue: queue)
+        let session: URLSession
+        if sliceEnd != nil, let kept = sliceSessions[i] {
+            session = kept
+        } else {
+            let cfg = RequestContext.sessionConfiguration(maxConnectionsPerHost: 2)
+            session = URLSession(configuration: cfg, delegate: self, delegateQueue: queue)
+            if sliceEnd != nil { sliceSessions[i] = session }
+        }
         let task = session.dataTask(with: ctx.makeRequest(url, range: range, extra: extra))
         let id = ObjectIdentifier(task)
-        conns[id] = Conn(index: i, retries: retries, probe: probe, generation: generation)
+        conns[id] = Conn(index: i, retries: retries, probe: probe, generation: generation, sliceEnd: sliceEnd)
         sessions[id] = session
         segStatus[i] = retries > 0 ? "Reconnecting (try \(retries + 1))…" : "Connecting…"
         task.resume()
     }
 
-    private func finishSession(for task: URLSessionTask) {
-        sessions.removeValue(forKey: ObjectIdentifier(task))?.finishTasksAndInvalidate()
+    private func finishSession(for task: URLSessionTask, keep: Bool = false) {
+        guard let s = sessions.removeValue(forKey: ObjectIdentifier(task)) else { return }
+        if keep { return }
+        if let i = sliceSessions.first(where: { $0.value === s })?.key { sliceSessions.removeValue(forKey: i) }
+        s.finishTasksAndInvalidate()
+    }
+
+    /// Starts the segment's next slice once the speed limit allows it.
+    private func scheduleSlice(_ i: Int) {
+        slicePending.insert(i)
+        segStatus[i] = "Speed limited"
+        let gen = generation
+        let go: () -> Void = { [weak self] in
+            self?.queue.addOperation {
+                guard let self, !self.stopped, !self.finished, gen == self.generation else { return }
+                // The limit may have been lowered meanwhile: wait for it.
+                let more = self.limitWait
+                if more > 0.02 {
+                    DispatchQueue.global().asyncAfter(deadline: .now() + more) { [weak self] in
+                        self?.queue.addOperation { guard let self, gen == self.generation else { return }; self.slicePending.remove(i); self.resumeSlice(i) }
+                    }
+                    return
+                }
+                self.slicePending.remove(i)
+                self.resumeSlice(i)
+            }
+        }
+        let wait = limitWait
+        if wait > 0.005 { DispatchQueue.global().asyncAfter(deadline: .now() + wait, execute: go) } else { go() }
+    }
+
+    private func resumeSlice(_ i: Int) {
+        guard !stopped, !finished else { return }
+        if i < state.segments.count, !state.segments[i].done, !conns.values.contains(where: { $0.index == i }) {
+            launch(i)
+        } else if let s = sliceSessions.removeValue(forKey: i) {
+            s.finishTasksAndInvalidate()
+        }
+        rebalance()
+        checkDone()
     }
 
     /// Fill free connection slots: restart orphaned segments, then split the largest one.
     private func rebalance() {
         guard !stopped, !finished, !waitingForNetwork, state.acceptsRanges, state.total != nil else { return }
-        var active = Set(conns.values.map(\.index))
-        while conns.count < maxConns {
+        var active = Set(conns.values.map(\.index)).union(slicePending)
+        while conns.count + slicePending.count < connectionTarget {
             if let i = state.segments.indices.first(where: { !state.segments[$0].done && !active.contains($0) && !retryPending.contains($0) }) {
                 launch(i)
                 active.insert(i)
@@ -349,6 +435,11 @@ public final class SegmentedDownloader: NSObject, DownloadEngine, URLSessionData
         for k in ["Accept-Encoding", "If-Range"] { if let v = task.originalRequest?.value(forHTTPHeaderField: k) { extra[k] = v } }
         var r = ctx.makeRequest(newURL, range: task.originalRequest?.value(forHTTPHeaderField: "Range"), extra: extra)
         r.httpMethod = request.httpMethod ?? "GET"
+        if r.httpMethod == "GET" {   // a form answered with a redirect: the next address is fetched without it
+            r.httpBody = nil
+            r.setValue(nil, forHTTPHeaderField: "Content-Type")
+            r.setValue(nil, forHTTPHeaderField: "Origin")
+        }
         completionHandler(r)
     }
 
@@ -418,10 +509,11 @@ public final class SegmentedDownloader: NSObject, DownloadEngine, URLSessionData
 
     public func urlSession(_ s: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         guard !stopped, let conn = isCurrent(dataTask), conn.validated else { return }
+        let id = ObjectIdentifier(dataTask)
         var seg = state.segments[conn.index]
         var chunk = data
         if seg.end != .max {
-            let room = seg.end - seg.pos + 1
+            let room = min(seg.end, conn.sliceEnd ?? seg.end) - seg.pos + 1
             if room <= 0 { dataTask.cancel(); return }
             if Int64(chunk.count) > room { chunk = chunk.prefix(Int(room)) }
         }
@@ -437,24 +529,57 @@ public final class SegmentedDownloader: NSObject, DownloadEngine, URLSessionData
         linkErrors = 0
         otherFailures = 0
         if seg.done { dataTask.cancel() }
-        // Speed limiter: briefly pause this connection when over the limit.
+        // Speed limiter. Every byte counts against the limit; a slice ends by itself and the next one
+        // waits for the limit (see scheduleSlice).
         let wait = max(RateLimiter.global.consume(chunk.count), config.limiter?.consume(chunk.count) ?? 0)
-        if wait > 0.02, !seg.done {
-            dataTask.suspend()
-            let gen = generation
-            DispatchQueue.global().asyncAfter(deadline: .now() + wait) { [weak self] in
-                self?.queue.addOperation {
-                    guard let self, !self.stopped, gen == self.generation, self.conns[ObjectIdentifier(dataTask)] != nil else { return }
-                    dataTask.resume()
-                }
+        if !seg.done, conn.sliceEnd == nil, limitRate > 0 {
+            if state.acceptsRanges, state.total != nil {
+                // The limit was turned on during this request: stop it here and go on in slices.
+                var c = conn
+                c.rotate = true
+                conns[id] = c
+                dataTask.cancel()
+            } else if wait > 0.02, !pausedTasks.contains(id) {
+                // A server that can't send parts of the file: pausing the connection is all there is.
+                pauseTask(dataTask)
             }
         }
         report()
     }
 
+    /// Suspends a connection until the limit allows more (one timer per connection).
+    private func pauseTask(_ task: URLSessionDataTask) {
+        let id = ObjectIdentifier(task)
+        pausedTasks.insert(id)
+        task.suspend()
+        let gen = generation
+        func later(_ t: TimeInterval) {
+            DispatchQueue.global().asyncAfter(deadline: .now() + t) { [weak self] in
+                self?.queue.addOperation {
+                    guard let self, !self.stopped, gen == self.generation, self.conns[id] != nil else { return }
+                    let more = self.limitWait
+                    if more > 0.02 { return later(more) }
+                    self.pausedTasks.remove(id)
+                    task.resume()
+                }
+            }
+        }
+        later(max(0.02, limitWait))
+    }
+
     public func urlSession(_ s: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard let conn = conns[ObjectIdentifier(task)] else { return }
         conns.removeValue(forKey: ObjectIdentifier(task))
+        pausedTasks.remove(ObjectIdentifier(task))
+        // A finished speed-limit slice (or a request stopped to continue in slices): next slice.
+        if conn.generation == generation, !stopped, !finished, conn.validated, conn.httpError == nil,
+           conn.index < state.segments.count, !state.segments[conn.index].done,
+           conn.rotate || (error == nil && conn.sliceEnd.map { state.segments[conn.index].pos > $0 } == true) {
+            finishSession(for: task, keep: conn.sliceEnd != nil && limitRate > 0)
+            scheduleSlice(conn.index)
+            report(force: true)
+            return
+        }
         finishSession(for: task)
         guard conn.generation == generation, !stopped, !finished else { return }
         var seg = state.segments[conn.index]
