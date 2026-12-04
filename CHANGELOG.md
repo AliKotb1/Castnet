@@ -2,14 +2,14 @@
 
 All notable changes to Castnet. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.6.0] - 2026-12-04
 
 ### Changed
 - **Downloads go straight to Castnet; the browser never downloads them**, like IDM and FDM. Firefox, Zen and other Firefox-family browsers stop the download as soon as its headers arrive, before it starts. Chrome-family browsers cancel it the moment it's created, and their download bubble stays hidden while Castnet takes over. Before, the browser kept downloading while Castnet checked the link, so the file was fetched twice, and files Castnet couldn't fetch were finished by the browser and then moved into Castnet.
 - Castnet asks for the address you clicked rather than where it redirected, so sites that issue a new signed link for each visit (Canvas, cloud storage) hand Castnet a fresh one.
 
 ### Added
-- **Torrents and magnet links.** Click a magnet link or a .torrent download in Chrome, Firefox or Zen, paste a magnet link into *Add URL* (or copy one), or open a .torrent file in Finder: Castnet downloads the torrent's files itself, shows peers and progress like any other download, pauses and resumes, and stops sharing when the files are complete. *Settings → Torrents* turns it off (a .torrent is then saved as a file) and can make Castnet the Mac's app for magnet links and .torrent files. The extension's panel has a matching switch, and ⌥ Option-click leaves a magnet link to the page. Castnet carries [aria2](https://aria2.github.io) 1.37.0 for this, built by `scripts/build-aria2.sh`, with a one-line fix so magnet links without a tracker find peers (aria2 rejected the public DHT bootstrap servers' replies). Tested with a local seeder (`test/torrent-lab.py`) and real torrents.
+- **Torrents and magnet links.** Click a magnet link or a .torrent download in Chrome, Firefox or Zen, paste a magnet link into *Add URL* (or copy one), or open a .torrent file in Finder: Castnet downloads the torrent's files itself, shows peers and progress like any other download, pauses and resumes, and stops sharing when the files are complete. *Settings → Torrents* turns it off (a .torrent is then saved as a file) and can make Castnet the Mac's app for magnet links and .torrent files. The extension's panel has a matching switch, and ⌥ Option-click leaves a magnet link to the page. Castnet carries [aria2](https://aria2.github.io) 1.37.0 for this, with a small fix so magnet links without a tracker still find peers.
 - **Form downloads** (*Export as CSV*, report buttons) go to Castnet too: it sends the form again with the same data (once, on one connection).
 - Downloads from a Firefox or Zen container use that container's cookies.
 - A link that opens a new tab only to download leaves no empty tab behind.
@@ -89,6 +89,7 @@ First public release. Versions up to 1.4.0 were private builds named *Grabber*; 
 - Finished files get macOS's quarantine flag like browser downloads, so Gatekeeper checks downloaded apps and disk images.
 - Fully self-contained: yt-dlp, FFmpeg and QuickJS are inside the app; nothing to install with Terminal or Homebrew. Universal (Apple Silicon and Intel), macOS 13 or later.
 
+[1.6.0]: https://github.com/AliKotb1/Castnet/releases/tag/v1.6.0
 [1.5.5]: https://github.com/AliKotb1/Castnet/releases/tag/v1.5.5
 [1.5.4]: https://github.com/AliKotb1/Castnet/releases/tag/v1.5.4
 [1.5.3]: https://github.com/AliKotb1/Castnet/releases/tag/v1.5.3

@@ -49,7 +49,11 @@ python3 "$ROOT/scripts/update-feed.py" "$VERSION" "https://github.com/$REPO/rele
 FFMPEG_SRC="$(ls "$ROOT"/vendor/src/ffmpeg-*.tar.xz 2>/dev/null | head -1)"
 [ -n "$FFMPEG_SRC" ] || { echo "vendor/src/ffmpeg-*.tar.xz is missing: run scripts/fetch-vendor.sh" >&2; exit 1; }
 cp "$FFMPEG_SRC" "$OUT/"
-(cd "$OUT" && shasum -a 256 Castnet-*.dmg ffmpeg-*.tar.xz castnet-update.json > SHA256SUMS.txt)
+# aria2's source and Castnet's patch to it, as its license (GPL) asks of anyone shipping the binary.
+ARIA2_SRC="$(ls "$ROOT"/vendor/src/aria2-*.tar.xz 2>/dev/null | head -1)"
+[ -n "$ARIA2_SRC" ] || { echo "vendor/src/aria2-*.tar.xz is missing: run scripts/build-aria2.sh" >&2; exit 1; }
+cp "$ARIA2_SRC" "$ROOT"/scripts/patches/aria2-*.patch "$OUT/"
+(cd "$OUT" && shasum -a 256 Castnet-*.dmg ffmpeg-*.tar.xz aria2-* castnet-update.json > SHA256SUMS.txt)
 
 # Release notes: install steps, then what changed.
 NOTES="$ROOT/dist/release-notes.md"
@@ -72,7 +76,7 @@ NOTES="$ROOT/dist/release-notes.md"
   cat "$CHANGES"
   echo
   echo "---"
-  echo "\`$(basename "$FFMPEG_SRC")\` is the unmodified FFmpeg source used for the bundled ffmpeg (LGPL 2.1+); see THIRD_PARTY_NOTICES.md."
+  echo "\`$(basename "$FFMPEG_SRC")\` is the unmodified FFmpeg source used for the bundled ffmpeg (LGPL 2.1+). \`$(basename "$ARIA2_SRC")\` and \`$(cd "$ROOT/scripts/patches" && ls aria2-*.patch | tr '\n' ' ' | sed 's/ $//')\` are the source of the bundled aria2 (GPL 2.0+) and Castnet's one-line patch to it. See THIRD_PARTY_NOTICES.md."
 } > "$NOTES"
 
 echo "==> release files in $OUT:"; ls -la "$OUT"

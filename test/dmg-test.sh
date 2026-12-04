@@ -23,10 +23,10 @@ APP="$WORK/Applications/Castnet.app"
 H="$APP/Contents/Helpers"
 
 codesign --verify --deep --strict "$APP" 2>/dev/null && pass "code signature valid" || fail "code signature"
-for b in MacOS/Castnet MacOS/castnet-host MacOS/castnet-cli Helpers/yt-dlp Helpers/ffmpeg Helpers/ffprobe Helpers/qjs PlugIns/CastnetSafari.appex/Contents/MacOS/CastnetSafari; do
+for b in MacOS/Castnet MacOS/castnet-host MacOS/castnet-cli Helpers/yt-dlp Helpers/ffmpeg Helpers/ffprobe Helpers/qjs Helpers/aria2c PlugIns/CastnetSafari.appex/Contents/MacOS/CastnetSafari; do
   a="$(lipo -archs "$APP/Contents/$b" 2>/dev/null)"
   [[ "$a" == *arm64* && "$a" == *x86_64* ]] || { fail "$b is not universal"; continue; }
-done && pass "all 8 executables are universal (Apple Silicon + Intel)"
+done && pass "all 9 executables are universal (Apple Silicon + Intel)"
 [ -f "$APP/Contents/Resources/Extension/manifest.json" ] && pass "Chrome-family extension is inside the app" || fail "extension missing"
 [ -f "$APP/Contents/Resources/Firefox/Castnet.xpi" ] && pass "Firefox/Zen add-on is inside the app" || fail "Firefox add-on missing"
 [ -f "$APP/Contents/PlugIns/CastnetSafari.appex/Contents/Resources/manifest.json" ] && codesign --verify "$APP/Contents/PlugIns/CastnetSafari.appex" 2>/dev/null \
@@ -36,7 +36,11 @@ echo "== tools run with Homebrew hidden"
 "${SB[@]}" "$H/ffmpeg" -hide_banner -version >/dev/null 2>&1 && pass "ffmpeg $(cat "$APP/Contents/Resources/ffmpeg.version")" || fail "ffmpeg"
 "${SB[@]}" "$H/qjs" -e 'console.log(1)' >/dev/null 2>&1 && pass "QuickJS" || fail "QuickJS"
 v=$("${SB[@]}" "$H/yt-dlp" --version --ignore-config 2>/dev/null) && pass "yt-dlp $v" || fail "yt-dlp"
+"${SB[@]}" "$H/aria2c" --version 2>/dev/null | grep -q 'Enabled Features:.*BitTorrent' \
+  && pass "aria2 $("$H/aria2c" --version | sed -n 's/^aria2 version //p') with BitTorrent (torrents)" || fail "aria2c"
+
 arch -x86_64 "$H/ffmpeg" -hide_banner -version >/dev/null 2>&1 && arch -x86_64 "$H/qjs" -e '1' >/dev/null 2>&1 \
+  && arch -x86_64 "$H/aria2c" --version >/dev/null 2>&1 \
   && pass "Intel slices run (Rosetta)" || fail "Intel slices"
 
 echo "== YouTube with only built-in tools"

@@ -8,7 +8,7 @@ import Darwin
 // the Castnet app over its Unix socket; the app is opened first only for something the person did (see below).
 // The host keeps no state and exits when the browser closes stdin.
 
-let version = "1.5.5"
+let version = "1.6.0"
 let bundleID = "app.castnet.mac"
 
 let socketPath: String = {

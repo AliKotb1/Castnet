@@ -43,7 +43,7 @@ The name: a cast net is the round fishing net that's thrown to catch everything 
 
 ## Install (for users)
 
-1. Download **Castnet-1.5.5.dmg** from [Releases](https://github.com/AliKotb1/Castnet/releases/latest), open it and drag **Castnet** into **Applications**.
+1. Download **Castnet-1.6.0.dmg** from [Releases](https://github.com/AliKotb1/Castnet/releases/latest), open it and drag **Castnet** into **Applications**.
 2. Open Castnet. It checks which browsers are actually installed, connects itself to each of them, and opens **Set Up Castnet**, which shows only your browsers. Pick one and follow its steps:
 
 | Browser | Steps in the setup window |
@@ -190,7 +190,7 @@ node test/e2e-renew.mjs /tmp/x         # real Chrome + a headless test copy of C
 python3 test/zen-firefox.py /tmp/x [browser-binary]   # Zen/Firefox through Marionette with a throwaway profile,
                                                       # including the same takeover checks
 ./test/app-update-test.sh /tmp/x       # a test copy updates itself in place and keeps its downloads
-./test/dmg-test.sh dist/Castnet-1.5.5.dmg   # installs the DMG into a sandbox with no Homebrew and downloads from it
+./test/dmg-test.sh dist/Castnet-1.6.0.dmg   # installs the DMG into a sandbox with no Homebrew and downloads from it
 ```
 
 The e2e tests use a separate test copy of the app (`CASTNET_HOME`, `CASTNET_HEADLESS`): own folder, own settings, own socket, never your real download list.
